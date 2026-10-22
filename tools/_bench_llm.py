@@ -68,6 +68,8 @@ TEST_UTTERANCES = [
     ("skip this track", "media_next_track"),
     ("mute", "toggle_mute"),
     ("take dictation for me", "start_dictation"),
+    ("explorer is acting up, give it a restart", "restart_explorer"),
+    ("my taskbar froze, can you reset it", "restart_explorer"),
     ("open notepad", "none"),  # not registered -- must decline, never guess
     # --- the new abstain path, using the real hallucinated transcripts
     # from logs/llm_usage_log.jsonl that used to get confidently (mis)dispatched ---

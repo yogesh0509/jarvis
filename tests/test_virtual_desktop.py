@@ -56,3 +56,12 @@ def test_current_desktop_check_agrees_across_fresh_threads():
     results.append(vd.is_window_on_current_desktop(hwnd))
 
     assert len(set(results)) == 1, f"disagreement across threads: {results}"
+
+
+def test_invalidate_makes_the_next_call_build_a_fresh_manager():
+    # After an explorer restart (actions.restart_explorer), a manager
+    # built against the old shell must not be reused.
+    before = vd._get_manager()
+    assert vd._get_manager() is before
+    vd.invalidate()
+    assert vd._get_manager() is not before

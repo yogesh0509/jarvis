@@ -99,7 +99,9 @@ jarvisctl.py         one-shot control-socket client (status/stats/debug/
 jarvis.cmd           `jarvis <command>` wrapper, `start` handled here directly
 launch.ps1           the actual `main.py` launch command (see DECISIONS.md's
                       "Voice replies and terminal theming" section for why
-                      this is a separate file)
+                      this is a separate file); after a sleep quit it waits
+                      and reruns `main.py` in the same window on wake --
+                      see scheduler/README.md's "One terminal across sleep"
 scheduler/           Task Scheduler XML templates + register_tasks.ps1 for
                       autostart/quit-on-sleep/restart-on-wake -- see
                       scheduler/README.md

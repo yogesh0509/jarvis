@@ -161,6 +161,8 @@ _TEXT_HINT_ACTIONS = (
     "set_timer",
     "cancel_timer",
     "system_status",
+    "restart_explorer",
+    "screenshot_full",
 )
 
 
@@ -527,19 +529,93 @@ def test_save_screenshot_returns_none_on_failure(tmp_path, monkeypatch):
     assert actions._save_screenshot(_ExplodingImage(), "test") is None
 
 
-def test_screenshot_full_grabs_all_screens_and_saves(tmp_path, monkeypatch):
+_LAPTOP = actions.monitors.MonitorInfo(
+    device=r"\.\DISPLAY2", key="laptop", is_internal=True, is_primary=False, friendly_name="",
+    rect=(697, 1080, 2233, 1944), work_rect=(697, 1080, 2233, 1896),
+)
+_MONITOR = actions.monitors.MonitorInfo(
+    device=r"\.\DISPLAY1", key="monitor", is_internal=False, is_primary=True, friendly_name="DELL",
+    rect=(0, 0, 1920, 1080), work_rect=(0, 0, 1920, 1032),
+)
+# Physical pixels, deliberately different from the virtualized rects
+# above -- the laptop is at 125%, so its 1536x864 is really 1920x1080.
+_PHYSICAL = {r"\.\DISPLAY1": (0, 0, 1920, 1080), r"\.\DISPLAY2": (697, 1080, 2617, 2160)}
+
+
+def _fake_screens(monkeypatch, tmp_path, monitors_list=(_MONITOR, _LAPTOP), focused="monitor"):
+    """Returns the list every ImageGrab.grab call's kwargs land in."""
     monkeypatch.setattr(actions, "SCREENSHOTS_DIR", tmp_path / "Screenshots")
+    monkeypatch.setattr(actions.monitors, "list_monitors", lambda **kw: list(monitors_list))
+    monkeypatch.setattr(actions.monitors, "physical_rect", lambda device: _PHYSICAL.get(device))
+    monkeypatch.setattr(actions.window_context, "foreground_monitor_key", lambda: focused)
     calls = []
     monkeypatch.setattr(actions.ImageGrab, "grab", lambda **kw: calls.append(kw) or _FakeImage())
+    return calls
 
-    result = actions.screenshot_full()
+
+def test_screenshot_full_captures_only_the_focused_screen(tmp_path, monkeypatch):
+    calls = _fake_screens(monkeypatch, tmp_path, focused="laptop")
+
+    result = actions.screenshot_full("take a screenshot")
+
+    assert result.status == "ok"
+    assert calls == [{"bbox": _PHYSICAL[r"\.\DISPLAY2"], "all_screens": True}]
+    assert "laptop" in result.text
+
+
+@pytest.mark.parametrize(
+    "text,device",
+    [
+        ("take a screenshot of my laptop screen", r"\.\DISPLAY2"),
+        ("screenshot the monitor", r"\.\DISPLAY1"),
+        ("screenshot the other screen", r"\.\DISPLAY2"),  # focused on the monitor
+    ],
+)
+def test_screenshot_full_captures_a_named_screen(tmp_path, monkeypatch, text, device):
+    calls = _fake_screens(monkeypatch, tmp_path, focused="monitor")
+
+    result = actions.screenshot_full(text)
+
+    assert result.status == "ok"
+    assert calls == [{"bbox": _PHYSICAL[device], "all_screens": True}]
+
+
+@pytest.mark.parametrize("text", ["take a screenshot of both screens", "screenshot all my screens"])
+def test_screenshot_full_captures_every_screen_only_when_asked(tmp_path, monkeypatch, text):
+    calls = _fake_screens(monkeypatch, tmp_path)
+
+    result = actions.screenshot_full(text)
 
     assert result.status == "ok"
     assert calls == [{"all_screens": True}]
 
 
+def test_screenshot_full_with_one_screen_just_takes_it(tmp_path, monkeypatch):
+    calls = _fake_screens(monkeypatch, tmp_path, monitors_list=(_MONITOR,))
+    assert actions.screenshot_full("take a screenshot").status == "ok"
+    assert calls == [{"all_screens": True}]
+
+
+def test_screenshot_full_falls_back_to_the_screen_under_the_mouse(tmp_path, monkeypatch):
+    calls = _fake_screens(monkeypatch, tmp_path, focused=None)
+    monkeypatch.setattr(actions.win32api, "GetCursorPos", lambda: (1000, 1500))  # on the laptop
+
+    actions.screenshot_full("take a screenshot")
+
+    assert calls == [{"bbox": _PHYSICAL[r"\.\DISPLAY2"], "all_screens": True}]
+
+
+def test_screenshot_full_declines_a_numbered_screen_rather_than_guess(tmp_path, monkeypatch):
+    calls = _fake_screens(monkeypatch, tmp_path)
+
+    result = actions.screenshot_full("screenshot screen two")
+
+    assert result.status == "no_effect"
+    assert calls == []
+
+
 def test_screenshot_full_reports_failure_honestly(tmp_path, monkeypatch):
-    monkeypatch.setattr(actions, "SCREENSHOTS_DIR", tmp_path / "Screenshots")
+    _fake_screens(monkeypatch, tmp_path)
     monkeypatch.setattr(actions.ImageGrab, "grab", lambda **kw: (_ for _ in ()).throw(OSError("no display")))
 
     result = actions.screenshot_full()
@@ -581,4 +657,134 @@ def test_screenshot_window_grabs_exactly_the_window_s_own_rect(monkeypatch):
 
     actions.screenshot_window()
 
-    assert grabbed == [{"bbox": (10, 20, 300, 400)}]
+    assert grabbed == [{"bbox": (10, 20, 300, 400), "all_screens": True}]
+
+
+# --- restart_explorer ----------------------------------------------------
+# Every OS touchpoint is faked: a test run must never take the real
+# taskbar down.
+
+
+class _FakeShell:
+    """psutil.Process stand-in. `exits_cleanly` = honours the exit message; `on_exit` runs once it's gone."""
+
+    def __init__(self, exits_cleanly=True, on_exit=lambda: None):
+        self.exits_cleanly = exits_cleanly
+        self.on_exit = on_exit
+        self.killed = False
+
+    def wait(self, timeout=None):
+        if not self.exits_cleanly and not self.killed:
+            raise actions.psutil.TimeoutExpired(timeout)
+        self.on_exit()
+
+    def kill(self):
+        self.killed = True
+
+
+def _fake_explorer(monkeypatch, shell, tray_hwnd=100):
+    """Wires restart_explorer to a fake shell; returns (state, launches, posts)."""
+    state = {"tray": tray_hwnd, "invalidated": False}
+    launches, posts = [], []
+    monkeypatch.setattr(actions, "_shell_tray_hwnd", lambda: state["tray"])
+    monkeypatch.setattr(actions, "_poll_until", lambda predicate, **kw: predicate())
+    monkeypatch.setattr(actions, "_user_environment", lambda: None)
+    monkeypatch.setattr(actions.win32process, "GetWindowThreadProcessId", lambda hwnd: (1, 4242))
+    monkeypatch.setattr(actions.psutil, "Process", lambda pid: shell)
+    monkeypatch.setattr(actions.win32gui, "PostMessage", lambda *args: posts.append(args))
+    monkeypatch.setattr(actions.virtual_desktop, "invalidate", lambda: state.update(invalidated=True))
+
+    def _launch(args, **kw):
+        launches.append(args)
+        state["tray"] = 200
+
+    monkeypatch.setattr(actions.subprocess, "Popen", _launch)
+    return state, launches, posts
+
+
+@pytest.mark.parametrize("text", ["restart my computer", "restart windows", "restart the computer", ""])
+def test_restart_explorer_declines_when_the_shell_is_not_named(monkeypatch, text):
+    shell = _FakeShell()
+    state, launches, posts = _fake_explorer(monkeypatch, shell)
+
+    result = actions.restart_explorer(text)
+
+    assert result.status == "no_effect"
+    assert result.text in phrases.PHRASES["restart_explorer_unclear"]
+    assert posts == [] and launches == [] and not shell.killed
+
+
+def test_restart_explorer_clean_exit_then_relaunches_it_itself(monkeypatch):
+    shell = _FakeShell(exits_cleanly=True)
+    state, launches, posts = _fake_explorer(monkeypatch, shell)
+    shell.on_exit = lambda: state.update(tray=0)  # clean exit: winlogon does NOT bring it back
+
+    result = actions.restart_explorer("restart windows explorer")
+
+    assert result.status == "ok"
+    assert posts == [(100, actions._WM_EXIT_EXPLORER, 0, 0)]
+    assert not shell.killed
+    assert len(launches) == 1 and launches[0][0].lower().endswith("explorer.exe")
+    assert state["invalidated"] is True
+
+
+def test_restart_explorer_kills_an_ignored_exit_and_leaves_the_relaunch_to_winlogon(monkeypatch):
+    shell = _FakeShell(exits_cleanly=False)
+    state, launches, posts = _fake_explorer(monkeypatch, shell)
+    shell.on_exit = lambda: state.update(tray=300)  # killed: AutoRestartShell brings it straight back
+
+    result = actions.restart_explorer("restart the taskbar")
+
+    assert result.status == "ok"
+    assert shell.killed
+    assert launches == []  # a second explorer.exe would just open a stray folder window
+
+
+def test_restart_explorer_starts_it_when_no_shell_is_running(monkeypatch):
+    state, launches, posts = _fake_explorer(monkeypatch, _FakeShell(), tray_hwnd=0)
+
+    result = actions.restart_explorer("restart explorer")
+
+    assert result.status == "ok"
+    assert posts == [] and len(launches) == 1
+
+
+def test_restart_explorer_reports_honestly_when_it_never_comes_back(monkeypatch):
+    shell = _FakeShell(exits_cleanly=True)
+    state, launches, posts = _fake_explorer(monkeypatch, shell)
+    shell.on_exit = lambda: state.update(tray=0)
+    monkeypatch.setattr(actions.subprocess, "Popen", lambda args, **kw: None)  # launched, never shows a taskbar
+
+    result = actions.restart_explorer("restart explorer")
+
+    assert result.status == "failed"
+    assert result.text in phrases.PHRASES["restart_explorer_not_back"]
+    assert state["invalidated"] is False
+
+
+def test_restart_explorer_that_cannot_be_stopped_changes_nothing(monkeypatch):
+    shell = _FakeShell(exits_cleanly=False)
+    shell.kill = lambda: (_ for _ in ()).throw(actions.psutil.AccessDenied(4242))
+    state, launches, posts = _fake_explorer(monkeypatch, shell)
+
+    result = actions.restart_explorer("restart explorer")
+
+    assert result.status == "failed"
+    assert result.text in phrases.PHRASES["restart_explorer_failed"]
+    assert launches == []
+
+
+def test_screenshots_dir_follows_a_redirected_pictures_folder(monkeypatch):
+    # OneDrive moves Pictures; the shell's answer wins over Path.home().
+    monkeypatch.setattr(actions.shell, "SHGetKnownFolderPath", lambda folder_id: r"C:\Users\x\OneDrive\Pictures\Screenshots")
+    assert actions._screenshots_dir() == actions.Path(r"C:\Users\x\OneDrive\Pictures\Screenshots")
+
+
+def test_screenshots_dir_falls_back_to_pictures_when_the_folder_is_not_known_yet(monkeypatch):
+    def _lookup(folder_id):
+        if folder_id == actions.shellcon.FOLDERID_Pictures:
+            return r"C:\Users\x\OneDrive\Pictures"
+        raise actions.pywintypes.com_error(-2147024894, "not found", None, None)
+
+    monkeypatch.setattr(actions.shell, "SHGetKnownFolderPath", _lookup)
+    assert actions._screenshots_dir() == actions.Path(r"C:\Users\x\OneDrive\Pictures\Screenshots")

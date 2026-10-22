@@ -129,6 +129,12 @@ INTENTS: dict[str, list[str]] = {
     "media_next_track": ["next track", "skip this track", "next song"],
     "media_previous_track": ["previous track", "go back a track", "previous song"],
     "lock_workstation": ["lock my computer", "lock the screen", "lock windows"],
+    # "restart my computer"/"restart windows" also clear 0.80 against
+    # these (0.84-0.91, checked against the real embedder) --
+    # restart_explorer itself declines anything that doesn't name the
+    # shell, so that collision costs a polite "can't" rather than a
+    # restarted taskbar.
+    "restart_explorer": ["restart windows explorer", "restart explorer", "restart file explorer", "restart the taskbar"],
     "describe_screen": ["what's on my screen", "what's on screen right now", "what am I looking at"],
     "now_playing": ["what's playing", "what's currently playing", "what song is this", "what's on spotify"],
     "move_to_monitor": ["move this to my laptop", "move this to my monitor", "move this to the other screen"],
@@ -158,7 +164,15 @@ INTENTS: dict[str, list[str]] = {
     ],
     # Validated against the real embedder: all three stay well-separated
     "open_snipping_tool": ["open snipping tool", "take a snip", "let me select an area to screenshot"],
-    "screenshot_full": ["take a screenshot", "screenshot my screen", "capture my screen"],
+    # Which screen comes from the utterance (see actions._screenshot_target);
+    # the laptop seed is here because "take a screenshot of my laptop
+    # screen" otherwise lands on screenshot_window (0.886).
+    "screenshot_full": [
+        "take a screenshot",
+        "screenshot my screen",
+        "capture my screen",
+        "take a screenshot of my laptop screen",
+    ],
     "screenshot_window": [
         "screenshot this window",
         "screenshot the current window",

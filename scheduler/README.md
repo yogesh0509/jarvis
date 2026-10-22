@@ -15,8 +15,8 @@ machine, and easy to mistake for something the code was doing.
 | Task | Trigger | Action |
 |---|---|---|
 | `Jarvis Voice Control` | logon | `wt.exe -F -p Jarvis` |
-| `Jarvis Quit On Sleep` | Kernel-Power **42** (system entering sleep) | `jarvisctl.py quit silent` |
-| `Jarvis Restart On Wake` | Power-Troubleshooter **1** (resumed) | `wt.exe -F -p Jarvis`, after a 15s delay |
+| `Jarvis Quit On Sleep` | Kernel-Power **42** (system entering sleep) | sets `Local\JarvisSleepQuit`, then `jarvisctl.py quit silent` |
+| `Jarvis Restart On Wake` | Power-Troubleshooter **1** (resumed) | `restart_on_wake.ps1`, after a 15s delay -- reruns Jarvis in the terminal it quit from, or `wt.exe -F -p Jarvis` if that's gone |
 
 ## Install
 
@@ -30,6 +30,40 @@ running it again replaces the live entry. The `{{USER}}`,
 registration, so the committed XML isn't pinned to one machine's SID and
 paths. `schtasks` insists on UTF-16 XML; the script handles that, and the
 templates stay UTF-8 so they diff cleanly.
+
+## One terminal across sleep
+
+The wake task used to open a new `wt.exe -F -p Jarvis` window every
+time, leaving the previous one behind at a prompt -- one stale window per
+lid close. Now the terminal stays and only the Python process cycles:
+
+- `launch.ps1` (the Jarvis profile's command) owns a named event,
+  `Local\JarvisSleepQuit`, for its whole life, and runs `main.py` in a
+  loop.
+- `Jarvis Quit On Sleep` sets that event just before `quit silent`. So
+  when `main.py` exits, `launch.ps1` knows whether it was for sleep. If
+  not -- `jarvis quit`, a crash, a single-instance stand-down -- the loop
+  ends at a prompt exactly as before.
+- After a sleep exit, `launch.ps1` creates `Local\JarvisWake` and waits
+  on it. `restart_on_wake.ps1` sets it, and a brand-new `main.py` starts
+  in the same window.
+
+The sleep/wake behaviour itself is unchanged: the process still quits the
+moment sleep begins, a fresh one (new process, new audio streams, nothing
+restored, wake-word-armed) starts on wake after the same 15s delay. The
+console is the only thing that carries over.
+
+`restart_on_wake.ps1` handles the races itself:
+
+| Situation at wake | Action |
+|---|---|
+| No `launch.ps1` running (window closed, or never started that way) | new window, as before |
+| `launch.ps1` running, but its Jarvis never quit for sleep (no event 42) | nothing -- it's still running; a new window would only have stood down on the mutex |
+| quit for sleep, still tearing down | waits up to 60s for it to reach its wait, then signals it |
+| ...and it never gets there | new window, rather than leave nothing running |
+
+`Local\JarvisWake` only exists while `launch.ps1` is actually waiting, so
+there is never a stale signal sitting around to restart Jarvis later.
 
 ## Why the wake task has a delay
 

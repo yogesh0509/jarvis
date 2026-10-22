@@ -46,6 +46,22 @@ class IVirtualDesktopManager(IUnknown):
 
 _thread_local = threading.local()
 
+# Bumped by invalidate(); a thread whose manager predates the current
+# generation builds a fresh one on its next call.
+_generation = 0
+
+
+def invalidate() -> None:
+    """
+    Drop every thread's cached manager -- called once explorer.exe has
+    been restarted (actions.restart_explorer), since a manager created
+    against the previous shell can't be trusted to answer for the new
+    one, and a wrong answer here is indistinguishable from the real
+    fail-closed case below.
+    """
+    global _generation
+    _generation += 1
+
 
 def _get_manager():
     """
@@ -63,8 +79,9 @@ def _get_manager():
     once, and sidesteps the whole class of bug rather than trying to
     detect and recover from a poisoned pointer.
     """
-    if not hasattr(_thread_local, "manager"):
-        comtypes.CoInitialize()
+    if not hasattr(_thread_local, "manager") or _thread_local.generation != _generation:
+        if not hasattr(_thread_local, "manager"):
+            comtypes.CoInitialize()
         # This is an in-process COM server (twinapi/shell), not a local
         # out-of-process one -- CLSCTX_LOCAL_SERVER fails with "Class
         # not registered" (verified the hard way: it does NOT raise
@@ -76,6 +93,7 @@ def _get_manager():
             interface=IVirtualDesktopManager,
             clsctx=comtypes.CLSCTX_INPROC_SERVER,
         )
+        _thread_local.generation = _generation
     return _thread_local.manager
 
 

@@ -37,6 +37,8 @@ design choice from scratch. Project overview and setup live in
 - [Social intents and the acoustic gate](#social-intents-and-the-acoustic-gate)
 - [Proactive briefing on boot](#proactive-briefing-on-boot)
 - [Removed: "how many files are in this folder"](#removed-how-many-files-are-in-this-folder)
+- [Restarting Windows Explorer](#restarting-windows-explorer)
+- [Screenshots: one screen, real pixels, the real folder](#screenshots-one-screen-real-pixels-the-real-folder)
 
 ## Listening: wake-word sessions, not per-command push-to-talk
 
@@ -647,6 +649,18 @@ regardless of what it was doing before sleep. The three Task Scheduler
 entries that implement this, and the mutex-race fix mentioned above, are
 documented in `scheduler/README.md` -- nothing in the Python code
 observes power events at all.
+
+**The process restarts on wake; the terminal doesn't.** The wake task
+used to launch `wt.exe -F -p Jarvis` unconditionally, so every lid close
+left the old window behind at a prompt and opened a new one. `launch.ps1`
+now loops: the sleep task sets a named event before `quit silent`, and
+after a sleep exit the script waits for the wake task's signal and runs a
+fresh `main.py` in the same window. Deliberately done in the launcher and
+the tasks, not in `main.py` -- the process still exits completely on
+sleep, so the brand-new-streams guarantee above is untouched. Any other
+exit still drops to a prompt, and the wake task still opens a new window
+when there's no such terminal to hand off to. Mechanics and race handling
+in `scheduler/README.md`'s "One terminal across sleep".
 
 **`jarvis status` reports LLM warm/cold state and listener liveness, not
 just the session state.** `LLM warm` / `LLM warming` / `LLM cold` / `LLM
@@ -2221,3 +2235,72 @@ dispatches" above); "how many windows" stays for `count_app_windows`.
 Earlier sections still mention it as history. An LLM that somehow emits
 the old name fails the enum re-validation in `infer()`, and
 `dispatch_llm_action` would decline it as an unknown action regardless.
+
+## Restarting Windows Explorer
+
+`restart_explorer` does what Task Manager's Restart button does for the
+shell (taskbar, Start menu, desktop). Explorer is stopped cleanly first by
+posting `WM_USER + 436` to `Shell_TrayWnd`. That is the undocumented
+message behind the taskbar's own "Exit Explorer" entry, and it saves the
+tray and taskbar state. The process is killed only if it ignores that for
+5s. Winlogon restarts a *killed* shell on its own (`AutoRestartShell`) but
+not a cleanly exited one, so the action waits up to 2s for a new taskbar
+before launching `explorer.exe` itself. Launching a second one while a
+shell already exists just opens a stray folder window. The relaunch uses
+an environment built fresh from the user's profile
+(`CreateEnvironmentBlock`), not Jarvis's own. Otherwise every app started
+from the taskbar for the rest of the logon would inherit Jarvis's
+environment. The action reports success only once `Shell_TrayWnd` exists
+again. After that it calls `virtual_desktop.invalidate()`, because the
+thread-local `IVirtualDesktopManager`s were created against the old
+shell. A wrong answer from one of those can't be told apart from the
+fail-closed `False`.
+
+**Lexical guard, inside the action.** Checked against the real embedder,
+"restart my computer" (0.84), "restart the computer" (0.86) and "restart
+windows" (0.91) all clear the 0.80 fast-path threshold against this
+action's seeds. Rewording the seeds can't separate them, because
+"restart windows" sits right next to "restart windows explorer". So the
+action itself declines unless the utterance contains "explorer",
+"taskbar", "shell" or "start menu". The reply is an honest "I can't
+restart the machine". The guard lives in `actions.py` rather than in
+either resolver, so it covers the fast path and the LLM path alike.
+
+This is the one action that closes anything. Open File Explorer windows
+go down with the shell, unless Explorer's "launch folder windows in a
+separate process" option is on. That is inherent to what was asked for.
+It was added without a confirmation step, which is why the guard above
+matters.
+
+## Screenshots: one screen, real pixels, the real folder
+
+Three fixes to `screenshot_full` and `screenshot_window`. Each came from
+a reply of "Saved, sir." that wasn't true in the way the user meant.
+
+**The folder.** `SCREENSHOTS_DIR` was `Path.home()/Pictures/Screenshots`.
+On this machine OneDrive's folder backup has moved Pictures to
+`%USERPROFILE%\OneDrive\Pictures`, which is where Windows' own
+screenshots go. Every Jarvis screenshot was going into an old local
+folder nobody looked in. The path now comes from the shell's
+Screenshots known folder (`SHGetKnownFolderPath`), falling back to the
+Pictures known folder and then the old path.
+
+**One screen, not all of them.** `screenshot_full` used to grab the
+whole virtual desktop as one image. It now captures one monitor. If the
+user names one, that monitor is used, resolved by
+`monitors.resolve_monitor_mention` as describe_screen and
+move_to_monitor do. Otherwise it's the monitor the focused window is on,
+then the one under the mouse. Every screen only when asked ("both",
+"all", "every"), when there's only one monitor, or when neither focus
+nor the mouse can place one. A numbered or unknown screen gets the same
+honest decline describe_screen gives.
+
+**Physical pixels.** This process is DPI-unaware on purpose (see
+`plan_move_rect`), so every monitor and window rect it reads is
+virtualized. The laptop panel at 125% reports as 1536x864.
+`ImageGrab` captures in physical pixels, so a virtualized rect crops the
+wrong area. `screenshot_window` also grabbed only the primary screen.
+Together these saved a solid-black image for any window on the laptop,
+confirmed live. Both grabs now read their rect inside
+`monitors.physical_pixels()`, which switches the thread's DPI awareness
+only for that call and then restores it, and grab with `all_screens=True`.

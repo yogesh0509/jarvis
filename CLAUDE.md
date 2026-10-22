@@ -98,7 +98,9 @@ shell commands. Every LLM-produced field is re-validated against real
 enums in `llm_intent.py`'s `infer()` before it reaches `actions.py`; the
 grammar constraint (GBNF from a JSON schema) is never trusted as the only
 layer. The current action set is non-destructive by construction — "close"
-always means minimize, never actually closing/quitting an app — and there
+always means minimize, never actually closing/quitting an app (the one
+exception is `restart_explorer`, which closes open folder windows along
+with the shell, and only fires if the utterance names Explorer) — and there
 is deliberately no confirmation step yet (would be needed before adding
 any action with real side effects like delete/send).
 

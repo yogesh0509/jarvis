@@ -146,6 +146,7 @@ def test_frequent_action_confirmations_are_not_all_sir():
         ("move_monitor_ok", {"monitor": "your monitor"}),
         ("move_monitor_already_there", {"monitor": "your laptop screen"}),
         ("volume_at", {"percent": 40}),
+        ("screenshot_saved_screen", {"monitor": "your laptop screen"}),
         ("input_level_high", {"percent": 92}),
     ],
 )

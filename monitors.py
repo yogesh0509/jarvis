@@ -35,6 +35,7 @@ Cached with a short TTL instead (see list_monitors), refreshed
 automatically once the cache goes stale.
 """
 
+import contextlib
 import ctypes
 import time
 from ctypes import wintypes
@@ -266,6 +267,42 @@ def list_monitors(*, force_refresh: bool = False) -> "list[MonitorInfo]":
     _cache = _classify(raw, technologies)
     _cache_ts = now
     return _cache
+
+
+# --- physical pixels, for screen grabs only ---------------------------------
+#
+# Every rect above is DPI-virtualized (this process is DPI-unaware -- see
+# plan_move_rect). PIL's ImageGrab always captures in *physical* pixels,
+# so a virtualized rect crops the wrong area of any screen not at 100%.
+# Confirmed live: the laptop panel (125%) reports as 1536x864 here, and
+# screenshot_window's crop of a window on it came back solid black.
+# Switched per thread, only around the call that needs it, and restored
+# -- never process-wide, for the reason plan_move_rect gives.
+_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+_user32_dpi = ctypes.WinDLL("user32")  # own function objects, so these argtypes stay local
+_user32_dpi.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+_user32_dpi.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+
+
+@contextlib.contextmanager
+def physical_pixels():
+    """Win32 geometry calls inside this block return physical pixels, matching ImageGrab's own coordinates."""
+    previous = _user32_dpi.SetThreadDpiAwarenessContext(_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    try:
+        yield
+    finally:
+        if previous:
+            _user32_dpi.SetThreadDpiAwarenessContext(previous)
+
+
+def physical_rect(device: str) -> "Optional[tuple[int, int, int, int]]":
+    """A monitor's full bounds in physical pixels, by its GDI device name (MonitorInfo.device); None if it's gone."""
+    with physical_pixels():
+        for handle, _hdc, _rect in win32api.EnumDisplayMonitors():
+            info = win32api.GetMonitorInfo(handle)
+            if info["Device"] == device:
+                return tuple(info["Monitor"])
+    return None
 
 
 def monitor_key_for_point(x: int, y: int) -> Optional[str]:

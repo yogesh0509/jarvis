@@ -145,6 +145,24 @@ PHRASES = {
     "next_track": ("Skipping ahead, sir.", "Next one.", "Moving on.", "Ahead we go."),
     "prev_track": ("Going back a track, sir.", "Back one.", "Previous track, sir.", "Rewinding."),
     "lock": ("Locking up, sir.", "Locking the machine.", "Securing it now, sir."),
+    "restart_explorer_ok": (
+        "Explorer's back up, sir.",
+        "Restarted -- the taskbar's back.",
+        "Done, sir. Explorer's been restarted.",
+    ),
+    "restart_explorer_unclear": (
+        "I can restart Explorer, sir, but not the machine itself.",
+        "Only Explorer's within my reach, sir -- not a full restart.",
+    ),
+    "restart_explorer_failed": (
+        "Explorer wouldn't stop, sir -- nothing's changed.",
+        "Couldn't restart Explorer, sir. It's still running as it was.",
+    ),
+    # Said with no taskbar on screen -- so it says how to get it back.
+    "restart_explorer_not_back": (
+        "Explorer hasn't come back, sir. Control, Shift, Escape, then run explorer.",
+        "The taskbar's not back yet, sir -- Task Manager can run explorer for you.",
+    ),
     # --- counts -----------------------------------------------------
     "count_none": ("None open right now, sir.", "Nothing open at the moment.", "Not one, sir."),
     "count_one": ("One window open, sir.", "Just the one.", "A single window, sir."),
@@ -462,6 +480,11 @@ PHRASES = {
         "Saved, sir.",
         "Got it -- saved to your screenshots, sir.",
         "There you go, sir.",
+    ),
+    "screenshot_saved_screen": (
+        "Saved {monitor}, sir.",
+        "Got {monitor} -- it's in your screenshots.",
+        "There you go, sir -- {monitor}, saved.",
     ),
     "screenshot_failed": (
         "Couldn't save that, sir.",

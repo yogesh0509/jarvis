@@ -11,6 +11,8 @@ Paraphrasing works -- these are representative, not exhaustive. Anything
 unrecognized gets a spoken "not sure how to do that yet" instead of
 being ignored, and nothing in the current command set is destructive
 (nothing deletes, sends, or closes an app without minimizing first).
+The one exception is restarting Explorer: any open File Explorer
+folder windows close with it, the same as Task Manager's Restart.
 
 **Talking to it**
 - "hey jarvis", wait for "Yes, sir?", then speak -- hands-free, for everyday use
@@ -35,6 +37,8 @@ being ignored, and nothing in the current command set is destructive
 - "turn the volume up/down" / "mute"
 - "play" / "pause" / "skip this track" / "previous track"
 - "lock my computer" -- genuinely locks your screen
+- "take a screenshot" -- the screen your focused window is on; "screenshot my laptop screen" / "the monitor" / "the other screen" for a specific one, "both screens" for everything. Saved to Windows' own Screenshots folder (OneDrive's, if Pictures is backed up there)
+- "restart windows explorer" / "restart the taskbar" -- what Task Manager's Restart does for Windows Explorer; you have to say "explorer", "taskbar" or "start menu" ("restart my computer" gets a polite no -- it can't restart the PC)
 
 **VS Code**
 - "switch to the bdk_wallet window in vscode" -- jumps to the open window whose title contains that name

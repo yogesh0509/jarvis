@@ -21,11 +21,15 @@ import time
 from pathlib import Path
 
 import psutil
+import pywintypes
 import win32api
 import win32con
 import win32gui
 import win32process
+import win32profile
+import win32security
 from pathvalidate import sanitize_filename
+from win32com.shell import shell, shellcon
 from PIL import ImageGrab
 
 import app_titles
@@ -36,6 +40,7 @@ import monitors
 import phrases
 import slots
 import timers
+import virtual_desktop
 import window_context
 from apps_registry import APPS
 from virtual_desktop import is_window_on_current_desktop
@@ -484,6 +489,112 @@ def lock_workstation() -> Outcome:
     return Outcome(phrases.pick("lock"), "ok")
 
 
+# A word that has to actually be *said* before restart_explorer acts --
+# see its docstring for why the embedding match alone isn't enough.
+_EXPLORER_WORDS = {"explorer", "taskbar", "shell"}
+
+# Undocumented but long-stable: what the taskbar's own Ctrl+Shift+
+# right-click "Exit Explorer" entry posts to itself -- a clean shutdown
+# that saves tray/taskbar state, rather than a kill.
+_WM_EXIT_EXPLORER = win32con.WM_USER + 436
+
+
+def _poll_until(predicate, timeout=0.5, interval=0.02):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+def _shell_tray_hwnd() -> int:
+    """The taskbar's own window -- present exactly while an explorer.exe is running *as the shell*, not just as a folder window."""
+    try:
+        return win32gui.FindWindow("Shell_TrayWnd", None)
+    except Exception:
+        return 0
+
+
+def _user_environment() -> "dict[str, str] | None":
+    """
+    The user's default environment, built fresh from their profile --
+    not this process's own, which a relaunched shell would otherwise
+    inherit and hand down to every app started from the taskbar for the
+    rest of the logon. None (inherit, the lesser evil) if it can't be built.
+    """
+    try:
+        token = win32security.OpenProcessToken(
+            win32api.GetCurrentProcess(), win32security.TOKEN_QUERY | win32security.TOKEN_DUPLICATE
+        )
+        return win32profile.CreateEnvironmentBlock(token, False)
+    except Exception:
+        return None
+
+
+def restart_explorer(hint_text: str = "") -> Outcome:
+    """
+    "Restart Windows Explorer" -- the same thing Task Manager's Restart
+    button does for the shell: stop explorer.exe (taskbar, Start menu,
+    desktop) and bring it back.
+
+    Only acts when the utterance actually names the shell
+    (_EXPLORER_WORDS, or "start menu"). Checked against the real
+    embedder before shipping: "restart my computer" (0.84), "restart
+    the computer" (0.86) and "restart windows" (0.91) all clear the
+    0.80 fast-path threshold against this action's seeds, and none of
+    them mean this. Same guard on both paths, since it lives here
+    rather than in either resolver -- fail closed with an honest "I
+    can't restart the machine" instead.
+
+    Clean exit first (_WM_EXIT_EXPLORER), a kill only if that's ignored.
+    Winlogon restarts a *killed* shell on its own (AutoRestartShell) but
+    not a cleanly exited one, so it gets a moment to do that before one
+    is launched here -- a second explorer.exe started while a shell
+    already exists just opens a stray folder window. Never claims
+    success without seeing the taskbar come back, and drops
+    virtual_desktop's cached COM managers once it has, since they were
+    connected to the shell that just went away.
+
+    The one action here that closes anything: open File Explorer
+    windows go down with the shell (unless explorer's own "launch
+    folder windows in a separate process" is on). That's inherent to
+    restarting it, and what was asked for.
+    """
+    lowered = hint_text.lower()
+    if not (set(re.findall(r"[a-z]+", lowered)) & _EXPLORER_WORDS or "start menu" in lowered):
+        return Outcome(phrases.pick("restart_explorer_unclear"), "no_effect")
+
+    old_hwnd = _shell_tray_hwnd()
+    if old_hwnd:
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(old_hwnd)
+            shell = psutil.Process(pid)
+            win32gui.PostMessage(old_hwnd, _WM_EXIT_EXPLORER, 0, 0)
+            try:
+                shell.wait(timeout=5)
+            except psutil.TimeoutExpired:
+                shell.kill()
+                shell.wait(timeout=3)
+        except psutil.NoSuchProcess:
+            pass
+        except Exception:
+            return Outcome(phrases.pick("restart_explorer_failed"), "failed")
+        _poll_until(lambda: _shell_tray_hwnd() != 0, timeout=2, interval=0.1)
+
+    if not _shell_tray_hwnd():
+        explorer_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
+        try:
+            subprocess.Popen([explorer_exe], env=_user_environment(), close_fds=True)
+        except OSError:
+            return Outcome(phrases.pick("restart_explorer_not_back"), "failed")
+
+    if not _poll_until(lambda: _shell_tray_hwnd() != 0, timeout=15, interval=0.25):
+        return Outcome(phrases.pick("restart_explorer_not_back"), "failed")
+    virtual_desktop.invalidate()
+    return Outcome(phrases.pick("restart_explorer_ok"), "ok")
+
+
 def set_timer(hint_text: str = "") -> Outcome:
     """
     "Set a timer for ten minutes" / "remind me in an hour to stretch" --
@@ -622,7 +733,27 @@ def system_status(hint_text: str = "") -> Outcome:
 # takes shows up alongside every other one the user already knows to
 # look for, rather than a project-internal folder nobody would think
 # to check.
-SCREENSHOTS_DIR = Path.home() / "Pictures" / "Screenshots"
+#
+# Asked of the shell (the Screenshots known folder), not built from
+# Path.home(): OneDrive's folder backup moves Pictures to
+# %USERPROFILE%\OneDrive\Pictures, and the hardcoded path once saved
+# every screenshot into a stale ~\Pictures\Screenshots nobody looks in
+# -- "Saved, sir." and no file where Windows puts the rest.
+_FOLDERID_SCREENSHOTS = "{B7BEDE81-DF94-4682-A7D8-57A52620B86F}"
+
+
+def _screenshots_dir() -> Path:
+    try:
+        return Path(shell.SHGetKnownFolderPath(pywintypes.IID(_FOLDERID_SCREENSHOTS)))
+    except Exception:
+        pass  # not created yet on this profile -- the Pictures folder still resolves
+    try:
+        return Path(shell.SHGetKnownFolderPath(shellcon.FOLDERID_Pictures)) / "Screenshots"
+    except Exception:
+        return Path.home() / "Pictures" / "Screenshots"
+
+
+SCREENSHOTS_DIR = _screenshots_dir()
 
 
 def open_snipping_tool() -> Outcome:
@@ -655,21 +786,73 @@ def _save_screenshot(image, prefix: str) -> "Path | None":
         return None
 
 
-def screenshot_full() -> Outcome:
+# "Screenshot both screens" / "all my screens" -- the one way to still
+# get every monitor in one image.
+_ALL_SCREENS_WORDS = {"both", "all", "every"}
+
+
+def _screenshot_target(hint_text: str, monitors_list: "list") -> "tuple[str | None, str | None]":
     """
-    "Take a screenshot of my screen" -- a silent full-screen grab (all
-    monitors, PIL.ImageGrab already a dependency and unused elsewhere
-    until now), saved with no UI at all, unlike open_snipping_tool's
-    interactive overlay.
+    (monitor_key, decline_phrase_key). A key of None with no decline
+    means every screen. A named screen wins (resolved by
+    monitors.resolve_monitor_mention, same as describe_screen and
+    move_to_monitor); otherwise the one the focused window is on, then
+    the one under the mouse -- and only if neither can be told, every
+    screen, rather than a guess at one.
     """
+    words = set(hint_text.lower().replace("'", "").split())
+    if len(monitors_list) <= 1 or words & _ALL_SCREENS_WORDS:
+        return None, None
+
+    current_key = window_context.foreground_monitor_key()
+    if current_key is None:
+        try:
+            current_key = monitors.monitor_key_for_point(*win32api.GetCursorPos())
+        except Exception:
+            current_key = None
+
+    named_key, reason = monitors.resolve_monitor_mention(hint_text, monitors_list, current_key)
+    if reason in ("numbered", "unnamed"):
+        return None, "screen_unnamed"
+    if reason == "ambiguous":
+        return None, "screen_ambiguous"
+    return (named_key if reason == "ok" else current_key), None
+
+
+def screenshot_full(hint_text: str = "") -> Outcome:
+    """
+    "Take a screenshot" -- a silent grab of one whole screen, saved with
+    no UI at all, unlike open_snipping_tool's interactive overlay. Which
+    screen: see _screenshot_target -- the focused one by default, a
+    named one ("screenshot my laptop screen") if said, every screen
+    only when asked for ("both screens") or when there's just one.
+
+    hint_text is the raw utterance (same convention as describe_screen's).
+    """
+    monitors_list = monitors.list_monitors()
+    target_key, decline = _screenshot_target(hint_text, monitors_list)
+    if decline is not None:
+        return Outcome(phrases.pick(decline), "no_effect")
+
+    target = next((m for m in monitors_list if m.key == target_key), None)
     try:
-        image = ImageGrab.grab(all_screens=True)
+        if target is None:
+            image = ImageGrab.grab(all_screens=True)
+        else:
+            bbox = monitors.physical_rect(target.device)
+            if bbox is None:
+                return Outcome(phrases.pick("screenshot_failed"), "failed")
+            image = ImageGrab.grab(bbox=bbox, all_screens=True)
     except Exception:
         return Outcome(phrases.pick("screenshot_failed"), "failed")
-    path = _save_screenshot(image, "screenshot")
+
+    path = _save_screenshot(image, f"screenshot_{target.key}" if target else "screenshot")
     if path is None:
         return Outcome(phrases.pick("screenshot_failed"), "failed")
-    return Outcome(phrases.pick("screenshot_saved"), "ok")
+    if target is None:
+        return Outcome(phrases.pick("screenshot_saved"), "ok")
+    monitor_label = _MONITOR_SPOKEN_NAMES.get(target.key, "that screen")
+    return Outcome(phrases.pick("screenshot_saved_screen", monitor=monitor_label), "ok")
 
 
 def screenshot_window() -> Outcome:
@@ -681,13 +864,18 @@ def screenshot_window() -> Outcome:
     same per-app title cleanup describe_screen already uses) rather
     than a bare timestamp, so the file is identifiable at a glance
     later without having to open it first.
+
+    The rect is read in physical pixels (monitors.physical_pixels) and
+    grabbed from every screen: the DPI-virtualized rect plus a
+    primary-only grab saved solid black for any window on the laptop.
     """
     fg_hwnd = win32gui.GetForegroundWindow()
     if not fg_hwnd or not win32gui.IsWindow(fg_hwnd):
         return Outcome(phrases.pick("screenshot_no_window"), "failed")
     try:
-        rect = win32gui.GetWindowRect(fg_hwnd)
-        image = ImageGrab.grab(bbox=rect)
+        with monitors.physical_pixels():
+            rect = win32gui.GetWindowRect(fg_hwnd)
+        image = ImageGrab.grab(bbox=rect, all_screens=True)
     except Exception:
         return Outcome(phrases.pick("screenshot_failed"), "failed")
 
@@ -1134,18 +1322,10 @@ def move_window_to_monitor(hint_text: str = "") -> Outcome:
     # let Windows decide which monitor to re-maximize onto based on
     # where the window *still* was -- so the whole sequence completed
     # "successfully" while the window silently stayed on the original
-    # monitor. `_poll_until` below is the fix: wait for each step's
+    # monitor. `_poll_until` is the fix: wait for each step's
     # effect to actually be observable before trusting it and moving on
     # to the next one, with a short budget rather than a single
     # immediate check.
-    def _poll_until(predicate, timeout=0.5, interval=0.02):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if predicate():
-                return True
-            time.sleep(interval)
-        return predicate()
-
     try:
         source_rect = original_placement[4]  # rcNormalPosition -- correct even while maximized/minimized
         source_monitor = by_key.get(monitors.monitor_key_for_rect(source_rect))
@@ -1207,6 +1387,7 @@ ACTIONS = {
     "media_next_track": media_next_track,
     "media_previous_track": media_previous_track,
     "lock_workstation": lock_workstation,
+    "restart_explorer": restart_explorer,
     "set_timer": set_timer,
     "cancel_timer": cancel_timer,
     "list_timers": list_timers,
@@ -1228,6 +1409,7 @@ _NO_PARAM_ACTIONS = (
     "media_next_track",
     "media_previous_track",
     "lock_workstation",
+    "restart_explorer",
     "describe_screen",
     "now_playing",
     "move_to_monitor",
@@ -1258,7 +1440,9 @@ def dispatch_llm_action(parsed: dict, text: str = "") -> Outcome:
     to send the focused window to), volume_up/volume_down (how much to
     change by, or an exact target -- see slots.parse_amount), and
     set_timer/cancel_timer (a duration and an optional label -- see
-    slots.parse_duration/extract_reminder_label). The no-param ones
+    slots.parse_duration/extract_reminder_label), and restart_explorer
+    (whether the shell was actually named), and screenshot_full (which
+    screen to capture, if one was named). The no-param ones
     among these (describe_screen, move_to_monitor, volume_up,
     volume_down, set_timer, cancel_timer) stay in _NO_PARAM_ACTIONS for
     parse_fast_path_intent's sake (their fast-path label carries no
@@ -1285,6 +1469,8 @@ def dispatch_llm_action(parsed: dict, text: str = "") -> Outcome:
         "set_timer",
         "cancel_timer",
         "system_status",
+        "restart_explorer",
+        "screenshot_full",
     ):
         result = ACTIONS[action](text)
     elif action in ("minimize_app", "maximize_app", "count_app_windows"):
