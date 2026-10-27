@@ -1,8 +1,6 @@
 """
-Tests for memory.py's locked get()/update() store. No real file I/O
-against the project's own logs/memory.json -- every test redirects
-MEMORY_PATH to a pytest tmp_path and resets the in-memory cache, the
-same two things a real process restart would give for free.
+Tests for memory.py's locked get()/update() store. Each test redirects MEMORY_PATH
+to a tmp_path and resets the in-memory cache; the real logs/memory.json is untouched.
 """
 
 import pytest
@@ -56,12 +54,7 @@ def test_a_corrupt_file_degrades_to_defaults_rather_than_raising(tmp_path):
 
 
 def test_a_key_added_to_defaults_after_an_older_file_was_written_still_comes_back(monkeypatch):
-    """
-    An on-disk file from before some new _DEFAULTS key existed must not
-    make a feature reading that new key hit a bare dict.get() miss --
-    _load_from_disk merges over the defaults rather than trusting the
-    file wholesale.
-    """
+    """An older file missing a newer _DEFAULTS key must still return it: loading merges over defaults."""
     memory.update("notes", lambda current: current + ["existing note"])
     monkeypatch.setattr(memory, "_cache", None)
     monkeypatch.setitem(memory._DEFAULTS, "a_future_key", "default_value")
@@ -77,11 +70,7 @@ def test_non_dict_json_on_disk_degrades_to_defaults(tmp_path):
 
 
 def test_concurrent_updates_to_different_keys_do_not_clobber_each_other():
-    """
-    The exact race this module's own docstring exists to close: two
-    independent read-modify-write cycles on different keys must both
-    survive, not just whichever one saved last.
-    """
+    """Two read-modify-write cycles on different keys must both survive, not just the last save."""
     memory.update("notes", lambda current: current + ["note one"])
     memory.update("preferences", lambda current: {**current, "wit": 2})
     memory.update("notes", lambda current: current + ["note two"])

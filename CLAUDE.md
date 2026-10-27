@@ -1,220 +1,88 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Fully local/offline Windows voice assistant: wake word ("hey jarvis") or push-to-talk (Right Ctrl) -> local transcription -> intent resolution against a fixed allowlist of actions -> execution -> spoken reply. No cloud dependency in the runtime. Claude Code makes every change here; the owner does not read code or logs.
 
-## What this is
+## Environment
 
-A fully local/offline voice-control assistant for Windows: wake word ("hey
-jarvis") or push-to-talk (Right Ctrl) -> local transcription -> intent
-resolution against a fixed allowlist of actions -> execution -> spoken
-reply. No cloud dependency anywhere in the runtime pipeline.
-
-## Environment — read this before running anything
-
-- **Native Windows Python process, not WSL2.** Mic capture, global hotkeys,
-  window management, and autostart are all unavailable from WSL2.
-- Always invoke the venv interpreter explicitly:
-  `.venv\Scripts\python.exe` (PowerShell) — never bare `python`, which
-  resolves to the Microsoft Store stub alias, not this project's interpreter.
-- **Model weights are not in the repo** (gitignored under `models/`). See
-  the README's "Fetching the models" table for what's required and where
-  each comes from. If a model is missing, model-loading code will fail —
-  that's an environment problem, not a code bug.
-- **`llama-cpp-python` is not in `requirements.txt`** — its sdist's nested
-  path structure breaks Windows' `MAX_PATH` during extraction. Install
-  separately from the prebuilt CPU wheel index (see README Setup section).
-- Python's own HTTPS client gets TLS-reset on this machine (antivirus
-  inspection, unconfirmed which product) — never add code that fetches
-  models via `huggingface_hub`/`fastembed` auto-download at runtime. Every
-  model loader reads from a local `models/<name>/` directory only.
+- Native Windows Python, not WSL2 (mic, hotkeys, window management, autostart don't exist there).
+- Always run `.venv/Scripts/python.exe` (forward slashes work in Bash and PowerShell). Bare `python` is the Microsoft Store stub.
+- The real app process is the *base* interpreter `Python312\python.exe` that the venv launcher spawns; it owns port 47123, the mic and the models. Inspect that one.
+- Model weights are not in the repo (`models/`, gitignored; fetch table in `README.md`). A missing model is an environment problem, not a code bug.
+- Python's HTTPS is TLS-reset on this machine (antivirus). Never add runtime downloads (`huggingface_hub`, `fastembed` auto-fetch); every loader reads `models/<name>/` only.
+- Install: `.venv/Scripts/python.exe -m pip install -r requirements.txt --only-binary=llama_cpp_python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu`, then `-r requirements-dev.txt`.
 
 ## Commands
 
-```powershell
-# install
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m pip install llama-cpp-python --prefer-binary --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
-
-# run the full stack (opens themed Windows Terminal profile)
-jarvis start
-
-# control an already-running instance (talks to localhost:47123)
-jarvis status | stats | pause | resume | quit
-jarvis debug [on|off]        # toggle terminal verbosity without restart
-jarvis aec [on|off]          # echo cancellation; off = system audio pauses
-                             # the wake word again, no restart
-jarvis quit silent           # skip the spoken goodbye -- the sleep task uses
-                             # this so the audio teardown finishes before
-                             # Windows suspends (see scheduler/README.md)
-
-# tests — no audio device, no models, no window manager required
-.\.venv\Scripts\python.exe -m pytest
-.\.venv\Scripts\python.exe -m pytest tests/test_actions.py
-.\.venv\Scripts\python.exe -m pytest tests/test_actions.py::test_name_here -v
-
-# HUD preview only (no mic/models/listener started)
-.\.venv\Scripts\python.exe hud.py
-
-# standalone LLM-fallback benchmark (run by hand after changing
-# llm_intent.py's model/prompt/schema)
-.\.venv\Scripts\python.exe tools\_bench_llm.py
-
-# echo-cancellation measurement on the current default output (plays a
-# stimulus through the speakers; --talk = you speak over it). Run once
-# per output device after touching echo_canceller.py/loopback.py
-.\.venv\Scripts\python.exe tools\_spike_aec.py [--talk] [--clip song.wav]
-
-# promote frequently-seen LLM-resolved phrases into the fast path
-# (manual only — restart jarvis afterward for new seeds to take effect)
-.\.venv\Scripts\python.exe seed_promotion.py
+```
+jarvis start | status | stats | pause | resume | quit [silent]
+jarvis debug [on|off]     # terminal verbosity; jarvis aec [on|off]  # echo cancellation
+.venv/Scripts/python.exe -m pytest [tests/test_x.py::test_name]    # ~30s; no audio device or window manager needed
+.venv/Scripts/python.exe tools/hygiene.py                          # comment/doc budgets and cross-references
+.venv/Scripts/python.exe -m ruff check .                           # undefined names, unused imports
+.venv/Scripts/python.exe tools/_bench_llm.py                       # by hand after changing llm_intent's model/prompt/schema
+.venv/Scripts/python.exe tools/_report.py                          # summary of logs/session.jsonl
+.venv/Scripts/python.exe tools/logq.py --since 2h --kind outcome    # filtered event lines (--counts, --grep, HH:MM)
+.venv/Scripts/python.exe seed_promotion.py                         # promote frequent LLM phrases (manual; restart after)
+.venv/Scripts/python.exe hud.py                                    # HUD preview, no mic or models
 ```
 
-There is no separate lint/format/build step configured in this repo.
+## Workflow
 
-## Architecture
+1. Find the area in the index below and read its `docs/decisions/` file first. Its "Rejected — don't retry" lists are things already tried and failed.
+2. Make the change plus a hermetic test.
+3. Run the full pytest and `tools/hygiene.py` before finishing. Tests that need no hardware must stay mockable; see `.claude/rules/tests.md`.
+4. If the *reason* behind a design changed, rewrite that decision file's section in place. Never append "update", "round two" or "correction" sections; `tools/hygiene.py` rejects them.
+5. New or changed voice action: use the `add-voice-action` skill. Runtime misbehaviour: use the `diagnose` skill.
+6. Commit only when asked: one logical change per commit, message giving what, why and the decision file touched. Pre-cleanup narrative history: `git show e95b89f:DECISIONS.md` (old single-file log).
+
+## Rules for comments and docs (these override "match surrounding comment density")
+
+- A comment states a constraint or non-obvious why, in at most 2-3 lines, and sits next to the code it protects. Add a `docs/decisions/<area>.md` pointer if evidence exists.
+- No incident stories, tuning history, measurements, "used to be", or cross-file narration in code. Evidence goes in the decision file, rewritten in place.
+- Editing a comment: edit it. Never leave the old and add a new one beside it.
+- Prefer a test over a comment for anything that can be asserted (see `tests/test_registry_sync.py`).
+- Docstrings: one-line summary plus the non-obvious contract; module docstrings end with `Decisions: docs/decisions/<x>.md`.
+- Budgets are enforced by `tools/hygiene.py` (the PostToolUse hook runs it on every edit). Don't loosen a budget to pass a change.
+- `main()` in `main.py` is one huge function of closures. Do not add closures to it; put new logic in module-level functions or other modules.
+- Doc placement: why/rejected/open gaps -> `docs/decisions/`; pipeline/modules/threads -> `docs/architecture.md`; user-facing usage -> `USER_GUIDE.md`; setup -> `README.md`.
+
+## Architecture in brief
 
 ```
-mic --> echo_canceller.py (AEC3 vs loopback.py's speaker reference)
-      --> openWakeWord ("hey jarvis") --> Silero VAD (utterance segmentation)
-      --> faster-whisper small.en (transcription)
-      --> intent_matcher.py (fast embedding match)
-            |-- confident match --> actions.py (dispatch)
-            \-- no match --> llm_intent.py (local Qwen2.5 LLM, grammar-constrained)
-                                --> actions.py (dispatch)
-      --> tts.py (spoken reply)
+mic -> echo_canceller (AEC3 vs loopback) -> openWakeWord -> Silero VAD -> faster-whisper small.en
+    -> intent_matcher (embedding, fast) --no match--> llm_intent (local Qwen2.5, grammar-constrained)
+    -> actions.ACTIONS dispatch -> tts (Piper)
 ```
 
-Push-to-talk (Right Ctrl) is a second, independent entry point into the
-same `intent_matcher.py` -> `llm_intent.py` -> `actions.py` -> `tts.py`
-pipeline, bypassing the wake-word/VAD-session layer (and echo
-cancellation -- it stays on the raw mic) entirely. `main.py`
-runs a three-mode listener loop (`wake` / `session_listening` /
-`session_recording`) plus the control server and single-instance guard.
+Push-to-talk is a second entry into the same matcher -> LLM -> actions -> tts path, bypassing the wake-word/VAD session layer and echo cancellation (it keeps its own VAD gate before Whisper). Full module list, threads and locks: `docs/architecture.md`.
 
-**The security boundary is `actions.ACTIONS`.** The embedding matcher and
-the LLM only ever select a *key* into this fixed dict of plain Python
-functions — neither path ever generates or executes arbitrary code or
-shell commands. Every LLM-produced field is re-validated against real
-enums in `llm_intent.py`'s `infer()` before it reaches `actions.py`; the
-grammar constraint (GBNF from a JSON schema) is never trusted as the only
-layer. The current action set is non-destructive by construction — "close"
-always means minimize, never actually closing/quitting an app (the one
-exception is `restart_explorer`, which closes open folder windows along
-with the shell, and only fires if the utterance names Explorer) — and there
-is deliberately no confirmation step yet (would be needed before adding
-any action with real side effects like delete/send).
+**Security boundary: `actions.ACTIONS`.** The matcher and the LLM only select a key into a fixed dict of plain Python functions; nothing derived from the transcript or the LLM is ever executed. Actions run fixed Python plus the registry's fixed `launch_command` strings (`shell=True`, so keep spoken input out of them). Every LLM field is re-validated in `llm_intent.validate_parsed` (the grammar is never the only layer). "Close" always means minimize; `restart_explorer` is the one action that closes windows. There is no confirmation step: add one before any action with real side effects (delete, send, close-without-save, disabling hardware or network/audio devices).
 
-### Module map
+## Invariants that apply everywhere
 
-| Module | Role |
+- Fail closed for anything correctness-adjacent (virtual-desktop checks, output gate, AEC coverage): a redundant extra window is a fine worst case; silently doing the wrong thing is not.
+- The listener thread must never die; background threads log via `threading.excepthook`.
+- `logs/session.jsonl` is the source of truth for what happened (the HUD is only a view). `logs/*` is gitignored runtime state; inventory in `docs/decisions/observability.md`.
+- `phrases.pick()` never repeats a variant back-to-back; `phrases.py` is the one file for wording.
+- Audio rules (callbacks, streams, locks, output gate): `.claude/rules/audio.md`, loaded when you touch those files.
+
+## Area index (read the file before changing that area)
+
+| File in `docs/decisions/` | Covers / symptoms |
 |---|---|
-| `main.py` | orchestrator: audio streams, wake word, VAD, session state machine, control server, single-instance guard |
-| `actions.py` | execution layer — every allowlisted action as a plain function; the only thing ever dispatched to |
-| `apps_registry.py` | registered-apps table (8 curated entries) + whatever `app_discovery.py` finds — the actual security boundary for "open/minimize apps in general" |
-| `app_discovery.py` | scans the Start Menu at startup to expand the registry; never overrides a curated entry |
-| `intent_matcher.py` | fast path: local sentence-embedding similarity match (cosine threshold 0.80) |
-| `local_embedder.py` | ONNX inference for `bge-small-en-v1.5`, bypasses fastembed's HF auto-download |
-| `llm_intent.py` | fallback path: local Qwen2.5-1.5B-Instruct via `llama-cpp-python`, grammar-constrained JSON output; model + `llama_cpp` import are both lazy; also runs a background prewarm (see `main.py`'s `_start_llm_prewarm`) |
-| `seed_promotion.py` | logs LLM-resolved phrases; promotes frequent ones into the fast path (manual only) |
-| `monitors.py` | physical-display identification (laptop vs external — `QueryDisplayConfig`, not the primary-monitor flag) and spoken-mention resolution ("my laptop screen", "the other screen") |
-| `window_context.py` | ranks candidate windows when several of the same app are open — title-hint matching, monitor bias, recency, cycle-on-repeat |
-| `app_titles.py` | per-app window-title cleanup for spoken replies (VS Code/Chrome/Spotify/Discord) — pure string functions, no win32 |
-| `vad.py` | Silero VAD wrapper — carries recurrent state, so never share one instance across independent audio streams |
-| `virtual_desktop.py` | `IVirtualDesktopManager` COM wrapper (current-desktop check); thread-local, `CLSCTX_INPROC_SERVER` |
-| `tts.py` | Piper TTS playback, mic-mute-while-speaking (count-based, not boolean), persistent output stream with device-failure recovery |
-| `output_monitor.py` | detects whether the system's default audio output is playing anything at all (Spotify, a video, anything -- not just Jarvis's own voice) via `IAudioMeterInformation`; gates wake-word detection and session dispatch while true *and* echo cancellation isn't covering, push-to-talk unaffected |
-| `loopback.py` | WASAPI loopback capture of the default output (hand-rolled comtypes, 16kHz mono via `AUTOCONVERTPCM`) -- the echo canceller's reference; gap-fills idle silence, reopens on a default-device change |
-| `echo_canceller.py` | WebRTC AEC3 (`livekit`'s `AudioProcessingModule`, lazily imported) run inside the main capture callback; `coverage()` is the fail-closed "is cancellation demonstrably working on this output right now" answer the output gate uses; also the reference delay aligner and the session echo floor |
-| `hud.py` | single locked writer for all user-facing terminal output; degrades to plain `print()` when stdout isn't a terminal |
-| `earcons.py` | short non-verbal audio cues synthesized with numpy at import; routed through `tts._begin_speaking`/`_end_speaking` so they get mic-muted too |
-| `phrases.py` | reply phrasing as pools of variants — the one file to change for wording/tone |
-| `jarvisctl.py` | one-shot control-socket client (`127.0.0.1:47123`) for status/stats/debug/aec/pause/resume/quit |
-| `jarvis.cmd` | `jarvis <command>` wrapper; `start` launches `wt.exe -F -p Jarvis` directly since `jarvisctl.py` can only talk to an already-running instance |
-
-### Conventions that matter here
-
-- **Never let an exception escape a `sounddevice` callback.** PortAudio's
-  ffi callback returns `paAbort` on any escaping exception and **permanently
-  kills the stream** for the process's life — not a dropped frame, the end
-  of listening. Every audio callback wraps its full body in try/except
-  that logs and returns. `tests/test_audio_callbacks.py` also asserts
-  `sounddevice` still uses `error=_lib.paAbort`; if that assumption ever
-  changes upstream, this guard stops being load-bearing.
-- **Audio device streams are opened once at startup and kept open for the
-  process's life**, never per-call/per-press. A freshly-opened Windows
-  audio device reliably glitches its first chunk(s), both directions.
-- **A running audio stream is not the same as a working one.**
-  `INPUT_WATCHDOG_SECONDS` only catches a stream that stopped calling
-  back; `INPUT_SILENCE_SECONDS` catches one still running but delivering
-  constant digital silence (a wedged capture driver). Never infer "audio
-  is arriving" from "callbacks are arriving" — see DECISIONS.md's "Input
-  health" section for the incident and the amplitude-vs-variation test
-  it led to.
-- **Every touch of `main.py`'s shared `stream` variable must hold
-  `_stream_lock`.** It's written from two threads (the listener's own
-  watchdog/reopen, and the control-socket thread's pause/resume/quit)
-  with no other synchronization between them — audit-confirmed to leave
-  two capture streams open concurrently under a pause/resume-vs-reopen
-  race. Never reuse `_processing_lock` for this — it can be held up to
-  30s by an in-flight LLM call, and a pause must not wait behind that.
-  See DECISIONS.md's "stream-lock race" section.
-- **System audio output (Spotify, a video, a call) is a different
-  problem from Jarvis hearing its own voice.** `is_speaking()` only
-  covers Jarvis's own TTS. For everything else, `echo_canceller.py`
-  subtracts what the speakers are playing (`loopback.py`'s reference)
-  from the mic, and `output_monitor.py`'s gate holds wake-word
-  detection and session dispatch only while output plays *and*
-  `echo_canceller.coverage()` isn't `covering`. The gate is what stopped
-  a real false-trigger (a session opened on music, lyrics dispatched as
-  volume commands), so any doubt about coverage must keep it closed.
-  The reference must reach AEC3 *before* its echo: never let the
-  loopback queue sit deep -- 16 frames of slack once made AEC3 useless
-  (6dB). Input health is judged on the raw signal, before cancellation.
-  A session frame at or below `INPUT_SILENCE_FLOOR` is never speech,
-  whatever Silero says, and every playback stop resets the acoustic
-  models: Silero's state after a reply's residual calls the exact
-  zeros AEC3 outputs "speech" (see DECISIONS.md's "Ghost speech after
-  replies").
-  Push-to-talk stays raw and exempt, same as every other override here.
-  See DECISIONS.md's "System output" and "System output, round two".
-- **Fail closed, not open**, for anything security/correctness-adjacent
-  (e.g. virtual-desktop membership checks) — a redundant extra window is
-  a fine worst case; silently doing the wrong destructive-adjacent thing
-  is not.
-- **The listener loop must never die on an unhandled exception, and
-  containment starts at the mode-dispatch `try:`, not the top of the
-  loop.** `main.py` wraps the whole mode-dispatch block in try/except,
-  logs, speaks an apology, and resets to a known-good state — but
-  anything added between `audio_q.get()` and that `try:` runs uncontained
-  and needs its own try/except, or it can kill the thread silently while
-  `jarvis status` keeps reporting healthy (this has happened once
-  already). `threading.excepthook` logs any thread that dies to
-  `session.jsonl` as a backstop. See DECISIONS.md for the full account.
-- Structured event logging goes to `logs/session.jsonl` regardless of what
-  the HUD chooses to display — the HUD is a view, not the source of truth.
-- `phrases.pick()` never returns the same variant twice in a row for a
-  given key — back-to-back repeats are what actually reads as robotic.
-- Tests run with no audio device, no models, and no window manager
-  present — anything added to `tests/` must stay mockable against that
-  constraint (see existing tests for the pattern per module).
-
-For the *why* behind any of the above (real bugs hit, tuning history,
-rejected alternatives), see `DECISIONS.md` — it's written as a decision
-log, not just a feature list, and is the first place to check before
-re-deriving a design choice from scratch.
-
-## Documentation map
-
-The docs were split by audience — check the right one before re-deriving
-something that's already written down:
-
-| File | Covers |
-|---|---|
-| `README.md` | Project overview, setup, fetching models, starting Jarvis |
-| `USER_GUIDE.md` | Day-to-day usage, the four-state diagram, full `jarvis` command reference |
-| `ARCHITECTURE.md` | Pipeline shape, security boundary, full module-by-module layout |
-| `DECISIONS.md` | The decision log — why, not just what, organized by area |
-| `ENVIRONMENT.md` | This dev machine's quirks (TLS resets, double-process-spawn) |
-| `KNOWN_LIMITATIONS.md` | Known gaps, deliberately deferred rather than fixed |
-| `STATUS.md` | Phase-by-phase build history |
-| `scheduler/README.md` | The Task Scheduler entries behind autostart/sleep/wake |
+| `listening-sessions.md` | wake word does nothing, session open/idle close, VAD thresholds, onset debounce, near-miss and stuck-gate logs, pause/resume (`_set_enabled`), int16 clipping, false dispatches. `listener_loop` (closures inside `main()`) |
+| `push-to-talk.md` | Right Ctrl hold threshold, pre-buffer, PTT stream, barge-in trigger. `on_press`, `_confirm_hotkey_hold` (closures inside `main()`) |
+| `audio-reliability.md` | callbacks never raise, listener containment, NO MIC SIGNAL / deaf mic, stream lock race, queue draining |
+| `system-output-aec.md` | music/video triggering commands or blocking wake, AEC, loopback, output gate (first check: `jarvis status`, `jarvis aec`). `echo_canceller.py`, `loopback.py`, `output_monitor.py` |
+| `transcription.md` | Whisper accuracy AND decode latency (temperature fallback; a second cause of >30s replies), hotwords, mic level/clipping, hallucinated transcripts, the shadow pre-LLM gate (`transcript_gates.py`), fuzzy repair. `transcript` events |
+| `intent-resolution.md` | embedding fast path, LLM fallback, seeds/thresholds, social intents, seed promotion, apps registry/discovery, registries that must stay in sync, false-positive guards (numbered desktop, questions: `_QUERY_SHAPED_ACTIONS`) |
+| `llm-latency.md` | slow replies (also see `transcription.md`), LLM prompt/schema char budget, prewarm, persisted KV cache, deep-sleep unload. `llm_intent.py` |
+| `screens-windows.md` | virtual desktops, monitors, "move this to my laptop screen" (`move_to_monitor`), describe screen, focus stealing, DPI. `monitors.py`, `virtual_desktop.py` |
+| `window-context.md` | which window when several are open, title hints, cycle-on-repeat; also the interrogative guard ("sounded like a question"), move-vs-switch_desktop guard, Spotify/now_playing, deictic screen context. `window_context.py`, `app_titles.py` |
+| `voice-replies.md` | TTS, barge-in, earcons, phrases, mic mute while speaking. `tts.py`, `phrases.py`, `earcons.py` |
+| `hud.md` | terminal display, bands, theming, Windows Terminal profile, DECSTBM. `hud.py` |
+| `system-actions.md` | volume, media keys, lock, restart Explorer, screenshots, timers, system status, allowlist/security detail |
+| `feedback-outcome.md` | `actions.Outcome`, fail-closed postconditions, HUD/earcon/room-light truthfulness |
+| `control-lifecycle.md` | `jarvisctl`, autostart, sleep/wake tasks, single-instance guard, boot briefing, environment quirks |
+| `observability.md` | `logs/` files, rotation, per-stage timings, `tools/_report.py` |
+| `hygiene.md` | the comment/docstring/doc budgets and hooks themselves |

@@ -1,27 +1,10 @@
 """
-Turns a raw window title into something worth saying out loud. "main.py
-(Working Tree) (main.py) - jarvis - Visual Studio Code" is data a
-window manager needs, not something a person wants read back to them.
+Turns a raw window title into something worth saying aloud (describe_title). Pure string
+functions, one per app, keyed like apps_registry.APPS without importing it: no win32, so they
+test against captured real titles. A parser returns None when a title carries no usable
+information (callers fall back to the raw title); describe_title never raises.
 
-Pure string functions, one per app, keyed the same as
-apps_registry.APPS -- no win32 here at all (the raw title is already in
-hand by the time anything calls this) and deliberately no APPS import
-either, so this stays independently testable against captured real
-titles with no window manager or registry needed, matching
-window_context.py's own "pure decision logic, no win32" precedent.
-
-Each parser returns a short descriptor, or None if the title carries no
-usable information (Spotify idle/paused, an empty title) -- callers
-fall back to the raw title when a parser returns None. describe_title
-never raises: a parser bug degrades to the raw (trimmed) title rather
-than taking down the caller.
-
-Validated against titles captured live (see actions.describe_screen):
-VS Code's `[WSL: ...]` suffix, `(Working Tree)` and duplicated
-`(filename)` tags, and trailing "..." truncation; Chrome's `- Google
-Chrome`/`- Google Search` suffixes, unread-count "(3) " prefixes, and
-PWA windows that carry no browser suffix at all; Spotify's idle-vs-
-playing title shape ("Spotify Premium" vs "Artist - Track").
+Decisions: docs/decisions/window-context.md
 """
 
 import re
@@ -51,9 +34,7 @@ def describe_vscode(title: str) -> "str | None":
     t = _collapse(t)
     if not t:
         return None
-    # Truncation happens per-segment (VS Code cuts the file/description
-    # part, not the whole title), so strip the ellipsis per part below
-    # rather than once at the end of the whole string.
+    # VS Code truncates per segment, not the whole title, so strip the ellipsis per part.
     parts = [p.strip().rstrip(_TRUNCATION).strip() for p in t.split(" - ")]
     parts = [_TRAILING_PAREN_TAG.sub("", p).strip() or p for p in parts if p]
     parts = [p for p in parts if p]
@@ -87,11 +68,7 @@ _SPOTIFY_IDLE_TITLES = {"spotify", "spotify premium", "spotify free"}
 
 
 def describe_spotify(title: str) -> "str | None":
-    """
-    None specifically means "nothing useful to say" (idle/paused) --
-    Spotify's title only ever carries "Artist - Track" while something
-    is actually playing; there is no track info to read back otherwise.
-    """
+    """None means nothing to say (idle/paused): the title is "Artist - Track" only while playing."""
     if not title or title.strip().lower() in _SPOTIFY_IDLE_TITLES:
         return None
     if " - " in title:
@@ -129,10 +106,7 @@ _PARSERS = {
 
 
 def describe_title(app_key: "str | None", title: str) -> "str | None":
-    """
-    The public entry point -- dispatches to the app-specific parser if
-    one exists for `app_key`, else the generic trim. Never raises.
-    """
+    """Dispatch to the app's parser, else the generic trim. Never raises."""
     parser = _PARSERS.get(app_key, describe_generic)
     try:
         return parser(title)

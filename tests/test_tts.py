@@ -1,9 +1,6 @@
 """
-Tests for tts.py's is_speaking()/interrupt() bookkeeping -- the
-barge-in state machine. Deliberately doesn't load the real Piper voice
-or open a real audio device (both are per-machine, gitignored
-resources) -- covers the pure counting/id/threshold logic around
-playback, not actual audio output.
+Tests for tts.py's is_speaking()/interrupt() bookkeeping (the barge-in state machine).
+Hermetic: no Piper voice or audio device; only the counting/id/threshold logic.
 """
 
 import pytest
@@ -76,16 +73,8 @@ def test_a_new_utterance_issued_after_an_interrupt_is_not_itself_interrupted():
 
 
 def test_a_backlog_of_already_queued_ids_all_count_as_interrupted():
-    # The bug this guards: an earlier design recorded only a single
-    # exact "this one id is interrupted" value. Several speak() calls
-    # queued up close together (e.g. rapid press/release testing) each
-    # got their own id, but only the *latest* interrupt() call's id was
-    # remembered -- an older, still-queued call (blocked on
-    # _playback_lock, not yet even started) would find a *later* id had
-    # since overwritten the one meant for it, see no match, and play out
-    # in full. Confirmed directly: this caused a growing backlog that
-    # took many seconds to unwind instead of cutting off immediately.
-    # A threshold has no such gap: every id issued so far is <= it.
+    # Recording only the latest interrupted id left older still-queued calls unmatched,
+    # playing in full. A threshold has no gap: every id issued so far is <= it.
     id_a = tts._begin_speaking()
     id_b = tts._begin_speaking()
     id_c = tts._begin_speaking()
@@ -98,13 +87,8 @@ def test_a_backlog_of_already_queued_ids_all_count_as_interrupted():
 
 
 def test_interrupt_never_touches_the_output_stream_itself():
-    # interrupt() is pure bookkeeping only -- no stream I/O -- and must
-    # stay that way: calling stream.abort()/.start() from whatever
-    # thread calls interrupt() (rather than the thread actually
-    # mid-write() on that same stream, in _speak_now) is exactly the
-    # design this project tried and hit a real hang from -- confirmed
-    # directly, a rapid interrupt-while-writing cycle left the stream
-    # permanently wedged. See interrupt()'s docstring.
+    # interrupt() must stay pure bookkeeping: abort()/start() from its caller's thread,
+    # not the one mid-write() in _speak_now, once wedged the stream permanently.
     calls = []
 
     class TripwireStream:
@@ -125,13 +109,9 @@ def test_interrupt_never_touches_the_output_stream_itself():
 
 def test_a_reply_issued_after_an_interrupt_keeps_its_own_speaking_count():
     """
-    interrupt() used to zero _speaking_count outright -- but every call
-    it cut short still runs _end_speaking() in its own finally, and those
-    stale decrements then landed on a count that by then belonged to a
-    *newer* utterance. is_speaking() read False while audio was genuinely
-    playing, which is precisely the hole the count exists to close: the
-    always-on session listener hearing its own reply back through the mic
-    and acting on it as a fresh command.
+    interrupt() must not zero _speaking_count: the cut-short calls' stale
+    _end_speaking() decrements would land on a newer utterance and
+    is_speaking() would read False mid-playback.
     """
     tts._begin_speaking()  # an earcon, in flight
     tts._begin_speaking()  # the spoken reply behind it, in flight
@@ -154,9 +134,8 @@ def test_a_reply_issued_after_an_interrupt_keeps_its_own_speaking_count():
 
 
 def test_stale_end_accounting_nets_out_whatever_order_the_finallys_run_in():
-    # Nothing orders an interrupted worker's finally against a newer
-    # speak() -- both are daemon threads. The accounting has to hold
-    # either way round, so interleave them the other way here.
+    # Nothing orders an interrupted worker's finally against a newer speak();
+    # the accounting must hold either way round, so interleave the other way.
     tts._begin_speaking()
     tts._begin_speaking()
     tts.interrupt()

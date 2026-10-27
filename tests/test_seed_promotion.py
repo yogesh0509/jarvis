@@ -1,7 +1,6 @@
 """
-Tests for seed_promotion.py: compound_label, the learned-seeds label
-allowlist (the fix for a bad/hallucinated label becoming a permanent
-fast-path seed), and the promotion threshold/gate itself.
+Tests for seed_promotion.py: compound_label, the learned-seeds label allowlist
+(a hallucinated label must not become a permanent seed), and the promotion threshold.
 """
 
 import json
@@ -36,9 +35,7 @@ def test_compound_label_for_free_text_actions_is_none():
 
 
 def test_compound_label_for_no_param_actions_is_none():
-    # volume_up and friends aren't compound at all (no app/direction of
-    # their own) -- not promotable through this path, they're bare
-    # fast-path seeds from the start (see intent_matcher.py).
+    # volume_up and friends aren't compound: not promotable here, they're bare seeds from the start.
     assert sp.compound_label("volume_up", "none", "none") is None
     assert sp.compound_label("lock_workstation", "none", "none") is None
 
@@ -108,9 +105,7 @@ def test_promotion_requires_threshold_not_just_one_sighting(tmp_path, monkeypatc
     monkeypatch.setattr(sp, "PROMOTION_STATE_PATH", state_file)
     monkeypatch.setattr(sp, "LEARNED_SEEDS_PATH", seeds_file)
 
-    # Two near-duplicate hallucinations of the same real phrase, seen
-    # once each -- exactly the scenario that (at the old threshold of 2)
-    # nearly promoted a bad seed in this project's actual usage log.
+    # Two near-duplicate hallucinations of one phrase, seen once each, must not promote.
     with open(log_file, "w", encoding="utf-8") as f:
         f.write(json.dumps({"text": "some hallucinated phrase", "label": "focus_or_launch_app:vscode"}) + "\n")
 

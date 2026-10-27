@@ -1,43 +1,11 @@
-"""
-WASAPI loopback capture of whatever Windows is sending to the default
-output device -- the *reference* signal echo_canceller.py subtracts
-from the mic.
+"""WASAPI loopback capture of the default output: the reference echo_canceller.py subtracts.
 
-output_monitor.py can only answer "is anything playing"; to hear the
-user *over* the music instead of going deaf for the length of it
-(~29.5h across a 660h log, see DECISIONS.md), the echo canceller needs
-the actual samples that are about to come out of the speakers. Loopback is the one
-place those exist for every app at once -- Spotify, a browser, a call,
-Jarvis's own voice -- and for every output at once too: it taps the
-mix Windows hands the default render endpoint, whether that's the
-laptop speakers, an HDMI monitor or a Bluetooth speaker.
-
-Hand-rolled comtypes, like output_monitor.py and audio_endpoint.py,
-rather than a new dependency: sounddevice's bundled PortAudio build
-exposes no loopback devices at all (checked: no "[Loopback]" entries,
-PaWasapi_IsLoopback not exported). The stream asks Windows for 16kHz
-mono float directly (AUTOCONVERTPCM) -- the engine's own resampler does
-the 48kHz-stereo-to-16kHz-mono work, confirmed working on this machine
-for a loopback stream, so there's no DSP in here at all.
-
-Two things about loopback that shape the rest of this file:
-
-- **An idle endpoint delivers no packets, not silent ones.** Nothing
-  playing means GetNextPacketSize() just keeps saying 0. The echo
-  canceller wants an unbroken reference timeline, so GapFiller
-  synthesizes the silence the device didn't send.
-- **It follows the default device only by being reopened.** A stream
-  stays bound to the endpoint it was opened on; plugging in earbuds
-  makes them the default but this would keep capturing the old
-  speakers. The reader polls the default endpoint's ID once a second
-  and reopens on a change, bumping generation() so the canceller knows
-  its learned echo path is now meaningless.
-
-Failure here never takes anything down: the reader thread logs nothing
-itself (no _log_event from a leaf module), just drops to unhealthy and
-retries, and echo_canceller.py treats an unhealthy reference as "not
-covering" -- which puts main.py's output gate back exactly where it was
-before any of this existed.
+Hand-rolled comtypes (sounddevice's PortAudio exposes no loopback devices). The stream asks
+Windows for 16kHz mono float (AUTOCONVERTPCM), so there is no DSP here. An idle endpoint delivers
+no packets, so GapFiller synthesizes the silence. A stream stays bound to its endpoint: the reader
+polls the default device id once a second and reopens on change, bumping generation().
+Failure drops to unhealthy and retries (no _log_event); echo_canceller then reports not covering.
+Decisions: docs/decisions/system-output-aec.md
 """
 
 import threading
@@ -66,24 +34,17 @@ from comtypes import COMMETHOD, CLSCTX_ALL, GUID, HRESULT, IUnknown
 from audio_endpoint import CLSID_MMDeviceEnumerator, IMMDeviceEnumerator
 
 SAMPLE_RATE = 16000
-# 10ms -- WebRTC's audio processing module only ever takes frames of
-# exactly this length, so the reference is cut to it at the source.
+# 10ms: WebRTC's APM only takes frames of exactly this length.
 FRAME_SAMPLES = 160
 POLL_SECONDS = 0.01
-# A healthy stream delivers a packet every ~10ms; a gap this long means
-# the endpoint has gone idle and the silence has to be synthesized.
+# A healthy stream delivers a packet every ~10ms; a longer gap means idle: synthesize silence.
 GAP_FILL_AFTER_SECONDS = 0.03
 ENDPOINT_CHECK_SECONDS = 1.0
 REOPEN_BACKOFF_SECONDS = 1.0
-# 1.5s. echo_canceller.DelayAligner deliberately holds the reference
-# back by most of the measured echo delay (~0.5s on this machine's
-# laptop speakers, more over Bluetooth -- up to its MAX_ECHO_DELAY_MS),
-# so the queue has to be deeper than that plus a block of slack. While
-# nothing is consuming (paused, or AEC switched off) this also bounds
-# memory.
+# 1.5s: must exceed echo_canceller.MAX_HOLD_BACK_MS plus slack. Also bounds memory while
+# nothing consumes (paused, AEC off).
 MAX_PENDING_FRAMES = 150
-# How stale the last successful poll may be before is_healthy() stops
-# vouching for the stream.
+# Max staleness of the last poll before is_healthy() stops vouching for the stream.
 HEALTHY_POLL_SECONDS = 0.5
 
 IID_IAudioClient = GUID("{1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}")
@@ -102,9 +63,7 @@ _STGM_READ = 0
 _VT_LPWSTR = 31
 _VT_UI4 = 19
 
-# EndpointFormFactor (mmdeviceapi.h) -- for logs and the spike's report,
-# never for a decision: whether an output is covered is measured, not
-# assumed from what kind of device it claims to be.
+# EndpointFormFactor (mmdeviceapi.h): labels only, never a decision (coverage is measured).
 FORM_FACTORS = {
     0: "remote network device",
     1: "speakers",
@@ -138,8 +97,7 @@ class PROPERTYKEY(Structure):
 
 
 class PROPVARIANT(Structure):
-    # 8-byte header + 16-byte union on x64. Only VT_LPWSTR and VT_UI4 are
-    # ever read, both of which live in the first 8 bytes of the union.
+    # 8-byte header + 16-byte union on x64; only VT_LPWSTR/VT_UI4 are read (first 8 union bytes).
     _fields_ = [
         ("vt", c_uint16),
         ("reserved1", c_uint16),
@@ -170,9 +128,7 @@ class IPropertyStore(IUnknown):
 
 
 class IAudioClient(IUnknown):
-    # Full vtable in audioclient.h order -- every slot up to GetService
-    # has to be declared for GetService to land at the right offset,
-    # even though only a handful are ever called.
+    # Full vtable in audioclient.h order: every slot up to GetService must be declared.
     _iid_ = IID_IAudioClient
     _methods_ = [
         COMMETHOD(
@@ -245,12 +201,7 @@ windll.ole32.PropVariantClear.argtypes = [c_void_p]
 
 
 class Framer:
-    """
-    Cuts an arbitrary-length sample stream into exact FRAME_SAMPLES
-    frames, carrying the remainder over to the next push. Module-level
-    and COM-free for the same reason output_monitor.EdgeDebouncer is:
-    it's the part of this file with logic worth testing.
-    """
+    """Cuts a sample stream into exact FRAME_SAMPLES frames, carrying the remainder over."""
 
     def __init__(self, frame_samples: int = FRAME_SAMPLES):
         self.frame_samples = frame_samples
@@ -271,15 +222,11 @@ class Framer:
 
 
 class GapFiller:
-    """
-    How much silence to synthesize while the endpoint sends nothing.
+    """How much silence to synthesize while the endpoint sends nothing.
 
-    Tracks the wall-clock point up to which the reference timeline is
-    already accounted for. Real data resets that to "now"; a poll with
-    nothing in it, once the gap passes `fill_after_seconds`, hands back
-    exactly the sample count of the gap and advances the mark by that
-    much (not to "now" -- int() truncation would otherwise shave a
-    fraction of a sample off every fill and drift the timeline short).
+    Tracks the wall-clock point the reference timeline covers. Real data resets it to "now"; an
+    empty poll past `fill_after_seconds` returns the gap's sample count and advances the mark by
+    exactly that (not to "now": int() truncation would drift the timeline short).
     """
 
     def __init__(self, sample_rate: int = SAMPLE_RATE, fill_after_seconds: float = GAP_FILL_AFTER_SECONDS):
@@ -334,10 +281,9 @@ def describe_endpoint(device) -> "tuple[str, int | None]":
 
 
 def default_render_endpoint() -> "tuple[str, str, int | None]":
-    """
-    (id, friendly name, form factor) of the current default output.
-    Standalone, for tools/_spike_aec.py -- the reader thread keeps its
-    own enumerator. Initializes COM on the calling thread.
+    """(id, friendly name, form factor) of the default output, for tools/_spike_aec.py.
+
+    Initializes COM on the calling thread.
     """
     comtypes.CoInitialize()
     enumerator = comtypes.CoCreateInstance(
@@ -472,9 +418,7 @@ def _publish_failure(error: str) -> None:
 
 def _reader_loop() -> None:
     global _last_poll, _session_open
-    # This thread's own apartment, for its whole life -- same shape as
-    # output_monitor._poll_loop: the only thread that ever touches COM
-    # here, so nothing crosses apartments.
+    # This thread's own COM apartment; the only thread touching COM here (as output_monitor).
     comtypes.CoInitialize()
     enumerator = None
     session: "_Session | None" = None
@@ -515,13 +459,8 @@ def _reader_loop() -> None:
                     session = None
                     continue
         except Exception:
-            # Device invalidated (unplugged, switched, a sleep/resume
-            # cycle), no output device at all, a driver hiccup -- all
-            # the same answer: report unhealthy, back off, rebuild from
-            # scratch. Never let this thread die; a dead reader would
-            # leave echo_canceller.py waiting on a reference that never
-            # comes, which it already treats as "not covering", but
-            # silently and forever.
+            # Any failure (unplug, switch, sleep/resume, no device): report unhealthy, back off,
+            # rebuild. Never let this thread die: a dead reader fails closed, but silently forever.
             _publish_failure(traceback.format_exc(limit=3))
             if session is not None:
                 session.close()

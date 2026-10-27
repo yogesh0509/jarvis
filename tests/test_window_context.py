@@ -1,10 +1,7 @@
 """
-Tests for window_context's pure decision logic -- extract_hints,
-rank_windows, and CycleTracker -- built entirely over synthetic
-WindowInfo values, no real win32 calls (see enrich_windows, which is
-deliberately the only win32-touching function here and is left
-untested the same way actions.py's own window functions are: see
-test_actions.py's docstring for that convention).
+Tests for window_context's pure logic (extract_hints, rank_windows, CycleTracker)
+over synthetic WindowInfo values; no win32. enrich_windows, the only win32-touching
+function, is left untested.
 """
 
 from window_context import CycleTracker, WindowInfo, extract_hints, rank_windows
@@ -27,9 +24,7 @@ def _window(hwnd, title, *, monitor_key="monitor", z_index=0, minimized=False, f
 
 
 def test_extract_hints_strips_stopwords_and_short_tokens():
-    # No extra_stopwords here -- "chrome" is deliberately NOT a base
-    # stopword (extract_hints doesn't know what an app name is; the
-    # caller supplies that via extra_stopwords, tested separately below).
+    # No extra_stopwords: "chrome" is not a base stopword; the caller supplies app names.
     assert extract_hints("bring up") == set()
     assert extract_hints("open the file explorer window") == {"file", "explorer"}
 
@@ -39,8 +34,7 @@ def test_extract_hints_keeps_real_content_words():
 
 
 def test_extract_hints_uses_extra_stopwords_for_the_apps_own_name():
-    # "chrome" alone isn't in the base stopword list (it's app-specific,
-    # not a general filler word) -- the caller supplies it.
+    # "chrome" is app-specific, so only the caller's extra_stopwords drop it.
     assert extract_hints("open chrome", extra_stopwords=frozenset({"chrome"})) == set()
     assert extract_hints("the github chrome window", extra_stopwords=frozenset({"chrome"})) == {"github"}
 
@@ -81,9 +75,7 @@ def test_rank_windows_falls_back_to_recency_as_the_final_tiebreak():
 
 
 def test_rank_windows_drops_a_hint_token_that_matches_every_candidate():
-    # "chrome" matching every title carries no disambiguating information
-    # -- must not let it accidentally tie-break in a way that hides the
-    # real signal (monitor/recency) below it.
+    # "chrome" matches every title, so it carries no signal and must not hide monitor/recency.
     a = _window(1, "chrome window one", monitor_key="laptop", z_index=0)
     b = _window(2, "chrome window two", monitor_key="monitor", z_index=1)
     ranked = rank_windows([a, b], hint_tokens={"chrome"}, preferred_monitor="monitor")
@@ -121,11 +113,8 @@ def test_cycle_tracker_repeat_within_window_advances_to_next_candidate():
 
 
 def test_cycle_tracker_does_not_reuse_a_stale_ranking_within_the_window():
-    # The frozen hwnd order/index must survive even if the caller passes
-    # a freshly re-ranked list on the repeat (e.g. because focusing the
-    # first window changed its z_index) -- otherwise "the other one"
-    # could oscillate between the same two windows forever instead of
-    # advancing. Simulated here by reordering `ranked` between calls.
+    # The frozen hwnd order must survive a freshly re-ranked list on the repeat
+    # (focusing changes z_index), else "the other one" oscillates between two windows.
     tracker = CycleTracker()
     key = ("focus_or_launch_app", "chrome", frozenset())
     first_ranking = [_window(1, "a"), _window(2, "b")]

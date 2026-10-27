@@ -1,8 +1,6 @@
-"""
-Tests for echo_canceller.py -- the coverage state machine, the echo
-floor check, and Canceller's fail-closed handling, against a fake APM
-and a fake reference. livekit is never imported here (the real module
-loads it lazily, only in _LivekitApm), and nothing touches audio or COM.
+"""echo_canceller: coverage state machine, echo floor, fail-closed Canceller.
+
+Fake APM and reference; livekit is never imported and nothing touches audio or COM.
 """
 
 from collections import deque
@@ -78,9 +76,7 @@ class _Clock:
 
 
 def _fixed_aligner(hold_back_ms=0.0):
-    # No hold-back by default, and never re-measures: the constant
-    # synthetic frames below aren't audio GCC-PHAT can say anything
-    # meaningful about. DelayAligner has its own tests further down.
+    # No hold-back, never re-measures: constant synthetic frames mean nothing to GCC-PHAT.
     return ec.DelayAligner(initial_hold_back_ms=hold_back_ms, min_strength=float("inf"))
 
 
@@ -133,9 +129,7 @@ def test_tracker_reports_residual_high_when_cancellation_is_poor():
 
 
 def test_user_talking_over_the_music_does_not_flip_coverage():
-    # The low percentile is the point: the user's own speech is loud by
-    # design and must not read as "the canceller stopped working"
-    # halfway through the very command it's there to let through.
+    # The low percentile is the point: the user's loud speech must not read as the canceller failing.
     tracker = CoverageTracker(converge_seconds=0.0, residual_max_dbfs=-50.0, window_seconds=4.0, min_blocks=5)
     t = 0.0
     for _ in range(50):  # 4s of well-cancelled music
@@ -202,8 +196,7 @@ def test_quiet_residual_does_not_clear_the_floor_but_a_near_voice_does():
 
 
 def test_raw_audio_passes_through_untouched_while_nothing_plays():
-    # Wake word, VAD and Whisper were tuned on the raw signal; with
-    # nothing playing they must keep getting exactly that.
+    # Wake word, VAD and Whisper were tuned on the raw signal; keep it raw while nothing plays.
     canceller, reference, clock = _canceller()
     block = np.full(BLOCK, 0.1, dtype=np.float32)
     out = canceller.process(block)
@@ -271,10 +264,8 @@ def test_a_new_output_device_restarts_convergence_with_a_fresh_apm():
 
 
 def test_a_reference_queue_that_ran_deep_is_trimmed_all_the_way_back():
-    # Back to the hold-back, not to hold-back + slack: every frame left
-    # queued makes the reference that much later than its own echo. The
-    # spike's first laptop-speaker runs had it arriving ~125ms *after*
-    # the echo this way, and AEC3 managed 6dB.
+    # Trim to the hold-back, not hold-back + slack: any frame left queued delays the reference
+    # past its own echo.
     canceller, reference, clock = _canceller()
     reference.feed(0.1, count=8 + ec.REFERENCE_SLACK_FRAMES + 40)
     canceller.process(np.zeros(BLOCK, dtype=np.float32))
@@ -289,9 +280,7 @@ def test_ordinary_reader_jitter_does_not_trigger_a_trim():
 
 
 def test_the_reference_is_held_back_when_the_echo_comes_late():
-    # A 220ms hold-back -> 22 frames. Nothing reaches the canceller until
-    # the queue is deeper than that; from then on it's a fixed offset,
-    # one frame per frame.
+    # A 220ms hold-back = 22 frames: nothing reaches the canceller until the queue is deeper.
     apm = _FakeApm()
     canceller, reference, clock = _canceller(lambda: apm, aligner=_fixed_aligner(220))
     reference.feed(0.1, count=22)
@@ -354,8 +343,7 @@ def _delayed(reference, ms):
 
 
 def test_a_short_echo_path_needs_no_hold_back():
-    # The laptop-speaker case: the echo lands ~75ms after the reference
-    # with nothing held back -- already where AEC3 wants it.
+    # Laptop-speaker case: echo lands ~75ms after the reference, already where AEC3 wants it.
     aligner = ec.DelayAligner()
     reference = _noise(ec.DELAY_WINDOW_SECONDS)
     _feed_aligner(aligner, _delayed(reference, 75), reference)
@@ -365,8 +353,7 @@ def test_a_short_echo_path_needs_no_hold_back():
 
 
 def test_a_late_echo_is_held_back_to_the_target_residual():
-    # A Bluetooth-speaker-shaped case: echo 330ms after the reference.
-    # Hold back 250 so AEC3 is left the target 80.
+    # Bluetooth-shaped: echo at 330ms; hold back 250 so AEC3 is left the target 80.
     aligner = ec.DelayAligner()
     reference = _noise(ec.DELAY_WINDOW_SECONDS)
     _feed_aligner(aligner, _delayed(reference, 330), reference)
@@ -376,8 +363,7 @@ def test_a_late_echo_is_held_back_to_the_target_residual():
 
 
 def test_an_echo_that_beats_its_reference_shrinks_the_hold_back():
-    # Held back too far: the echo now arrives *before* the reference
-    # AEC3 is given (negative residual). Back off by the full error.
+    # Held back too far: echo arrives before the reference (negative residual); back off by the error.
     aligner = ec.DelayAligner(initial_hold_back_ms=300)
     reference = _noise(ec.DELAY_WINDOW_SECONDS)
     lag = int(0.1 * ec.SAMPLE_RATE)
@@ -388,8 +374,7 @@ def test_an_echo_that_beats_its_reference_shrinks_the_hold_back():
 
 
 def test_aligner_ignores_a_window_with_no_clear_echo():
-    # Headphones, or the user talking: no echo to measure, so the
-    # hold-back it already has stands.
+    # Headphones or the user talking: nothing to measure, so the existing hold-back stands.
     aligner = ec.DelayAligner(initial_hold_back_ms=200)
     _feed_aligner(aligner, _noise(ec.DELAY_WINDOW_SECONDS, seed=3), _noise(ec.DELAY_WINDOW_SECONDS, seed=4))
     assert aligner.maybe_update() is False

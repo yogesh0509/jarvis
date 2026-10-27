@@ -1,14 +1,7 @@
 """
-Tests for tools/_report.py -- the hand-run reader over
-logs/session.jsonl. Pure functions throughout (a list of dicts in,
-stdout out), so these run the same no-audio/no-models/no-window-manager
-way as the rest of tests/, even though the module under test lives
-outside main.py's own extraction pattern.
-
-_report.py isn't reached via conftest.py's project-root sys.path (that
-covers the root only, not tools/), so this file does its own -- mirrors
-_report.py's own sys.path.insert to reach the project root from tools/,
-just the other direction.
+Tests for tools/_report.py, the hand-run reader over logs/session.jsonl.
+Pure functions (dicts in, stdout out); tools/ isn't on conftest's sys.path,
+so this file inserts it itself.
 """
 
 import sys
@@ -85,14 +78,7 @@ def test_flags_a_candidate_whose_text_repeatedly_resolved_to_the_same_action(cap
 
 
 def test_does_not_flag_a_one_off_resolution():
-    """
-    The exact regression this exists for: a *single* resolved instance
-    is the LLM hallucinating a confident action from noise just as
-    easily as it's a real command -- "resolved once" alone must not
-    count as counter-evidence (checked live against this project's own
-    log: "oh" and "mobile key" both resolved to a plausible-looking
-    action exactly once, and neither was a real command).
-    """
+    """Resolved once is not counter-evidence: the LLM can hallucinate one action from noise."""
     events = [
         {"kind": "transcript_would_reject", "text": "oh", "reason": "avg_logprob", "avg_logprob": -1.2},
         {"kind": "resolved", "text": "oh", "parsed": {"action": "minimize_app"}},

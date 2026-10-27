@@ -1,46 +1,11 @@
-"""
-Acoustic echo cancellation for the always-on listener: subtracts
-whatever the speakers are playing (loopback.py's reference) from the
-mic, so "hey jarvis" can be heard *over* music or a movie instead of
-the listener going deaf for the length of it.
+"""Echo cancellation (WebRTC AEC3 via livekit, lazy-imported): subtracts loopback.py's reference.
 
-Before this, main.py's output gate (output_monitor.py) simply threw
-away every mic frame while anything played -- correct about the false
-trigger it was added for (Spotify lyrics opening a session and getting
-dispatched as volume commands), but it cost ~29.5h of deafness across a
-660h log. DECISIONS.md had already named the real fix: "subtracting a
-loopback reference from the mic signal". This is that, using WebRTC's
-AEC3 through the `livekit` package's AudioProcessingModule -- an 11MB
-prebuilt wheel, pure local DSP, no network. Imported lazily, so the
-test suite never loads it.
-
-**The gate is not removed; it's made conditional, and it fails closed.**
-coverage() answers whether cancellation is *demonstrably* working on
-the current output right now -- reference flowing, canceller healthy,
-converged, and the measured residual echo low. Anything short of that
-reads as not covering, and main.py gates exactly as it did before this
-module existed. Nothing here trusts a device list: headphones pass
-because almost no echo reaches the mic, laptop speakers pass if AEC3
-actually cancels them, and a Bluetooth speaker whose latency AEC3
-can't track fails on its own measured residual -- same rule for all.
-
-Choices worth knowing when reading the numbers:
-
-- **Transparent while nothing plays.** Once the reference has been
-  silent for IDLE_PASSTHROUGH_SECONDS, process() hands back the raw mic
-  (still feeding the canceller, so its state stays continuous). Wake
-  word, VAD and Whisper were all tuned on the raw signal; with nothing
-  playing, they still get exactly that.
-- **Only echo cancellation and the high-pass filter are on.** No noise
-  suppression or gain control -- the Intel SST DSP already does its own
-  ahead of this process, and stacking a second set would change the
-  signal the rest of the pipeline was tuned on.
-- **Push-to-talk never goes through this** (see main.py): it stays the
-  independent, always-works override.
-
-Every threshold below is provisional in the same sense WAKE_THRESHOLD
-is: a reasoned starting point, to be revisited from tools/_spike_aec.py
-runs and the `aec_stats` events this writes to session.jsonl.
+coverage() is the fail-closed answer to "is cancellation demonstrably working on this output
+right now"; anything short of covering leaves main.py's output gate holding. While nothing plays,
+process() returns the raw mic (wake/VAD/Whisper were tuned on it). Only echo cancellation and the
+high-pass filter are on (the SST DSP already does NS/AGC). Push-to-talk never goes through here.
+Thresholds are provisional (tools/_spike_aec.py, `aec_stats` events).
+Decisions: docs/decisions/system-output-aec.md
 """
 
 import atexit
@@ -57,65 +22,35 @@ SAMPLE_RATE = loopback.SAMPLE_RATE
 APM_FRAME_SAMPLES = loopback.FRAME_SAMPLES
 
 SILENCE_DBFS = -120.0
-# Reference below this counts as "nothing playing". Loopback taps the
-# mix before the endpoint volume, so this is about whether anything is
-# rendering at all, not how loud the room is.
+# Reference below this = "nothing playing". Loopback taps the mix before endpoint volume.
 REFERENCE_ACTIVE_DBFS = -60.0
 IDLE_PASSTHROUGH_SECONDS = 2.0
-# AEC3 needs a little audio to find the echo path's delay and adapt;
-# until this much active reference has gone through since the output
-# device last changed, coverage stays "converging" (gated).
+# Coverage stays "converging" (gated) until this much active reference since the output changed.
 AEC_CONVERGE_SECONDS = 1.5
-# The core coverage test: a low percentile of the post-cancellation
-# level, over the last RESIDUAL_WINDOW_SECONDS of blocks where the
-# reference was active. A low percentile rather than the median so the
-# user talking over the music -- loud blocks, by design not cancelled --
-# can't push a working canceller into "residual_high" mid-command.
+# Coverage test: low percentile of post-cancellation level over active-reference blocks in the
+# window. Low, not median, so the user talking over music can't flip it to "residual_high".
 AEC_RESIDUAL_MAX_DBFS = -50.0
 AEC_RESIDUAL_HYSTERESIS_DB = 6.0
 RESIDUAL_WINDOW_SECONDS = 4.0
 RESIDUAL_MIN_BLOCKS = 10
 COVERAGE_PERCENTILE = 30
-# Session speech onset (main.py) also has to clear the echo floor by
-# this margin while output plays: residual lyrics are quiet relative to
-# the floor they set, the user's near-field voice is not. The floor is
-# the median, deliberately more conservative than the coverage
-# percentile above.
+# Session onset must clear the echo floor (median, stricter than COVERAGE_PERCENTILE) by this
+# margin while output plays: residual lyrics don't, the near-field voice does.
 FLOOR_PERCENTILE = 50
 ECHO_ONSET_MARGIN_DB = 12.0
-# Alignment. The reference and the mic are paired frame-for-frame, and
-# every echo canceller needs each reference frame to reach it *before*
-# its echo shows up in the mic -- an echo that arrives first can't be
-# predicted, only suffered. Every 10ms of reference left queued when a
-# frame is popped makes the reference 10ms later relative to the mic.
-#
-# Learned the hard way, on the first tools/_spike_aec.py runs on this
-# machine's laptop speakers: a queue allowed to sit 16 frames deep made
-# the reference arrive ~125ms *after* its own echo, and AEC3 managed 6dB
-# -- a session would still have opened on the playback. So the queue is
-# trimmed back to the hold-back whenever it runs more than
-# REFERENCE_SLACK_FRAMES past it.
-#
-# The hold-back itself starts at zero: the echo path measured on the
-# laptop speakers is short (~25ms from loopback tap to captured mic
-# frame), well inside AEC3's own delay search (about half a second: 5
-# overlapping 128ms matched filters). DelayAligner re-measures while
-# audio plays (GCC-PHAT on exactly what AEC3 was fed) and holds the
-# reference back only if the echo comes in later than
-# TARGET_RESIDUAL_DELAY_MS -- e.g. a Bluetooth speaker adding a couple
-# of hundred ms after the loopback tap -- so AEC3 always has a short,
-# positive delay to find.
+# Alignment: each reference frame must reach AEC3 BEFORE its echo reaches the mic, and every
+# 10ms left queued delays it. The queue is trimmed to the hold-back once it runs more than
+# REFERENCE_SLACK_FRAMES past it (16 deep left AEC3 at 6dB). DelayAligner raises the hold-back
+# only if the echo arrives later than TARGET_RESIDUAL_DELAY_MS.
 INITIAL_HOLD_BACK_MS = 0.0
 TARGET_RESIDUAL_DELAY_MS = 80.0
 MAX_HOLD_BACK_MS = 1000.0
 DELAY_WINDOW_SECONDS = 2.0
-# GCC-PHAT peak-to-mean ratio below which the window had no clear echo
-# in it (headphones, the user talking, a near-silent passage) and the
-# current hold-back stands. The spike's laptop-speaker runs scored ~170-330.
+# GCC-PHAT peak-to-mean below this = no clear echo in the window; the hold-back stands.
 DELAY_MIN_STRENGTH = 8.0
 DELAY_ADJUST_MIN_MS = 30.0
 REFERENCE_SLACK_FRAMES = 6
-# AEC3's own initial alignment hint -- what's left after the hold-back.
+# AEC3's initial alignment hint: what is left after the hold-back.
 STREAM_DELAY_HINT_MS = int(TARGET_RESIDUAL_DELAY_MS)
 
 
@@ -137,9 +72,7 @@ def _rounded(value: "float | None") -> "float | None":
 
 
 def _to_int16(samples: np.ndarray) -> np.ndarray:
-    # Clipped first, same reason as main.py's wake-path conversion: the
-    # SST APO's gain can overshoot unity, and astype() wraps rather than
-    # saturating.
+    # Clip first: the SST APO's gain can overshoot unity and astype() wraps, not saturates.
     return (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16)
 
 
@@ -151,12 +84,10 @@ def clears_echo_floor(frame: np.ndarray, floor_dbfs: "float | None", margin_db: 
 
 
 def gcc_phat_lag_ms(mic: np.ndarray, reference: np.ndarray, max_lag_ms: float = MAX_HOLD_BACK_MS) -> "tuple[float, float]":
-    """
-    How far `mic` lags `reference`, in ms, by phase-transform cross-
-    correlation -- whitened, so a bass-heavy song doesn't smear the peak
-    the way plain correlation would. Returns (lag_ms, strength), strength
-    being the peak over the mean correlation: large for a clear echo,
-    near 1 for none. Positive lag = the echo arrives after the reference.
+    """How far `mic` lags `reference` in ms, by GCC-PHAT (whitened, so bass doesn't smear the peak).
+
+    Returns (lag_ms, strength); strength = peak/mean correlation, ~1 for no echo.
+    Positive lag = the echo arrives after the reference.
     """
     n = min(len(mic), len(reference))
     if n == 0:
@@ -173,21 +104,12 @@ def gcc_phat_lag_ms(mic: np.ndarray, reference: np.ndarray, max_lag_ms: float = 
 
 
 class DelayAligner:
-    """
-    How many 10ms reference frames to hold back before AEC3 sees them,
-    re-measured from the audio itself -- see INITIAL_HOLD_BACK_MS for
-    why that's needed at all. Pure (numpy only), so it's testable.
+    """How many 10ms reference frames to hold back before AEC3 sees them, re-measured from audio.
 
-    Keeps the last DELAY_WINDOW_SECONDS of mic and of the reference *as
-    it was actually fed* (same frame index for both). GCC-PHAT on that
-    pair measures the delay AEC3 is currently being asked to find, and
-    the hold-back moves by however far that is from
-    TARGET_RESIDUAL_DELAY_MS. Relative on purpose: the exact age of a
-    popped frame depends on where the reader happened to be in its own
-    10ms cycle, which nothing here can see -- but a correction by the
-    measured error is right regardless of that constant. Only a clear
-    peak moves anything, and only by more than DELAY_ADJUST_MIN_MS:
-    every move makes AEC3 re-adapt, so it mustn't chase jitter.
+    Keeps the last DELAY_WINDOW_SECONDS of mic and of the reference as actually fed; GCC-PHAT on
+    that pair gives the delay AEC3 is asked to find, and the hold-back moves by its error from
+    TARGET_RESIDUAL_DELAY_MS (relative: reader phase within its 10ms cycle is unknowable). Only a
+    clear peak, and only a move > DELAY_ADJUST_MIN_MS, since every move makes AEC3 re-adapt.
     """
 
     def __init__(
@@ -247,11 +169,7 @@ class DelayAligner:
         return True
 
 class CoverageTracker:
-    """
-    The covering/not-covering decision, as a pure state machine over
-    per-block measurements -- no audio, no COM, no livekit -- so every
-    transition is testable (same reasoning as output_monitor.EdgeDebouncer).
-    """
+    """The covering/not-covering decision as a pure state machine over per-block measurements."""
 
     def __init__(
         self,
@@ -277,7 +195,7 @@ class CoverageTracker:
         self._covering = False
 
     def restart_convergence(self, now: float) -> None:
-        """The canceller's alignment just moved -- what it measured before says nothing about after."""
+        """The alignment moved: earlier measurements no longer apply."""
         self._active_since = now
         self._residuals.clear()
         self._covering = False
@@ -337,26 +255,21 @@ class _LivekitApm:
 
     def capture(self, samples: np.ndarray) -> np.ndarray:
         frame = self._frame(samples)
-        # Must precede every process_stream() while echo cancellation is
-        # on -- WebRTC clears it after each call.
+        # Must precede every process_stream(): WebRTC clears it after each call.
         self._apm.set_stream_delay_ms(STREAM_DELAY_HINT_MS)
         self._apm.process_stream(frame)
         return np.frombuffer(frame.data, dtype=np.int16)
 
     def close(self) -> None:
-        # Released explicitly: left to its finalizer it runs after
-        # livekit's own atexit hook has torn the native runtime down, and
-        # prints an AssertionError traceback on every exit.
+        # Dispose explicitly: the finalizer runs after livekit's atexit teardown and prints a traceback.
         handle = getattr(self._apm, "_ffi_handle", None)
         if handle is not None:
             handle.dispose()
 
 
 class Canceller:
-    """
-    One mic stream's canceller. process() runs inside the PortAudio
-    callback, so it never raises -- any failure returns the raw block
-    and marks this unhealthy, which coverage() reports as not covering.
+    """One mic stream's canceller. process() runs in the PortAudio callback: never raises; a
+    failure returns the raw block and marks this unhealthy (coverage() then reports not covering).
     """
 
     def __init__(self, apm_factory, reference, clock=time.monotonic, aligner: "DelayAligner | None" = None):
@@ -402,15 +315,11 @@ class Canceller:
             generation = self._reference.generation()
             if generation != self._generation:
                 if self._generation is not None:
-                    # A different output device is a different echo
-                    # path; a fresh canceller converges on it faster
-                    # than one still holding the old one.
+                    # New output device = new echo path; a fresh APM converges faster.
                     apm.close()
                     apm = self._apm = self._apm_factory()
                 self._generation = generation
-                # Delay too: a Bluetooth speaker's latency is not the
-                # laptop speakers'. Back to the prior, re-measured from
-                # the new device's own audio.
+                # Delay too: back to the prior, re-measured from the new device.
                 self._aligner.reset()
                 with self._lock:
                     self._tracker.reset()
@@ -424,9 +333,7 @@ class Canceller:
             backlog = self._aligner.backlog_frames
             for start in range(0, n, APM_FRAME_SAMPLES):
                 mic_frame = block[start:start + APM_FRAME_SAMPLES]
-                # Held back by `backlog` frames -- see DelayAligner. With
-                # the reader gap-filling while idle, the queue is always
-                # stocked, so this is a fixed delay, not a starvation.
+                # Held back by `backlog` frames (DelayAligner); the queue is always stocked.
                 reference = self._reference.pop_frame() if self._reference.pending() > backlog else None
                 active = False
                 if reference is not None:
@@ -438,10 +345,8 @@ class Canceller:
                 self._aligner.record(mic_frame, reference, active)
                 cleaned = apm.capture(_to_int16(mic_frame))
                 out[start:start + APM_FRAME_SAMPLES] = cleaned.astype(np.float32) / 32768.0
-            # Back down to the hold-back itself, not to hold-back + slack:
-            # every frame left over makes the reference that much later
-            # relative to its echo -- see the alignment notes up top.
-            # The slack only stops this firing on ordinary reader jitter.
+            # Trim to the hold-back itself, not + slack (see alignment note); slack only
+            # stops this firing on reader jitter.
             if self._reference.pending() > backlog + REFERENCE_SLACK_FRAMES:
                 self._reference.drop_oldest(self._reference.pending() - backlog)
 
@@ -511,11 +416,8 @@ _canceller: "Canceller | None" = None
 
 
 def start() -> "str | None":
-    """
-    Creates the canceller and starts the loopback reader. Returns None
-    on success, or a one-line reason it couldn't -- never raises, so a
-    missing wheel or a native load failure leaves Jarvis exactly as it
-    was before this module existed (output gate unconditional).
+    """Creates the canceller and starts the loopback reader. Returns None, or a one-line failure
+    reason; never raises, so failure leaves the output gate unconditional.
     """
     global _canceller
     if _canceller is not None:
@@ -527,8 +429,7 @@ def start() -> "str | None":
         return f"{type(exc).__name__}: {exc}"
     loopback.start()
     _canceller = canceller
-    # Ahead of livekit's own atexit hook (registered when the module
-    # above was created, so it runs after this one -- atexit is LIFO).
+    # atexit is LIFO: this runs before livekit's own hook (registered at import).
     atexit.register(canceller.close)
     return None
 

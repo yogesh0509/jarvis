@@ -1,14 +1,10 @@
 """
-The execution layer. Every action the matcher/LLM can trigger lives
-here as a plain Python function, referenced only through ACTIONS at
-the bottom -- callers look up a key in this dict, they never execute
-a generated string or shell command. App-targeted actions are further
-bounded by apps_registry.APPS: an app_key must be a registered entry
-there, never free text -- that's the actual security boundary for
-"apps in general" (Phase 5), enforced here in code, not by trusting
-the LLM's grammar alone (defense in depth: even a malformed/bypassed
-grammar output still can't reference an unregistered app, since this
-layer does its own `if app_key not in APPS` check).
+Execution layer: every action the matcher/LLM can trigger is a plain function reachable only via
+ACTIONS; callers look up a key, never run a generated string or command. App-targeted actions also
+re-check `app_key in APPS` here (apps_registry.APPS is the boundary for "apps in general"), so a
+malformed grammar output still can't name an unregistered app.
+
+Decisions: docs/decisions/system-actions.md
 """
 
 import ctypes
@@ -49,33 +45,12 @@ from typing import NamedTuple
 
 class Outcome(NamedTuple):
     """
-    What an action actually did, not just what it says. Every action
-    used to return a bare spoken string, which meant success and
-    failure were indistinguishable to everything downstream: the same
-    "understood" chirp, the same reply glyph, the same stats category
-    for "Done, sir" and "That didn't take, sir" alike -- confirmed live
-    as a real correctness gap, not a theoretical one, by checking how
-    many times `hud.reply()`'s `ok=False` branch had ever actually
-    fired in practice (zero; `hud.ERROR` was unreachable).
+    What an action did, not just what it says; every ACTIONS entry returns one.
 
-    Three states, not two, because the phrase pools already draw this
-    distinction and always have -- this type just makes it visible
-    outside the string itself:
-      - "ok": it worked. ("Minimised, sir.")
-      - "no_effect": understood, correctly, and there was genuinely
-        nothing to do. ("Already up on this desktop, sir." /
-        "Nothing to minimise, sir." / "It's already on your laptop
-        screen, sir.") Not a failure -- the goal state may already
-        hold -- but distinct from "ok" because something was *asked
-        for* and nothing changed.
-      - "failed": attempted and it did not work, or the request
-        couldn't be serviced at all (an unregistered app, a folder
-        that wouldn't read, a window that never appeared).
-
-    `dispatch_llm_action` normalizes a bare `str` return to
-    `Outcome(text, "ok")` -- real actions convert to returning this
-    directly one at a time, and anything that hasn't yet (or a test's
-    monkeypatched stand-in) keeps working unchanged either way.
+    "ok": worked. "no_effect": understood, nothing to do (already focused, nothing to minimise) -- not
+    a failure. "failed": attempted and didn't, or couldn't be serviced (unregistered app, no window).
+    dispatch_llm_action wraps a bare str as Outcome(text, "ok"); tests mock ACTIONS with plain lambdas.
+    See docs/decisions/feedback-outcome.md.
     """
 
     text: str
@@ -94,12 +69,8 @@ def _matches_app(hwnd, app_key: str) -> bool:
     entry = APPS[app_key]
     if not win32gui.IsWindowVisible(hwnd) or not win32gui.GetWindowText(hwnd):
         return False
-    # Chrome_WidgetWin_1 is NOT unique to Google Chrome -- Electron apps
-    # (VS Code, Discord, Slack, Teams, ...) use the same window class on
-    # Windows, since Electron's native windowing is derived from Chromium's
-    # own views toolkit. Window class alone can't tell them apart; the
-    # owning process' actual executable name can. Learned this the hard
-    # way -- with VS Code open, "open chrome" was bringing VS Code forward.
+    # Chrome_WidgetWin_1 is shared by every Electron app (VS Code, Discord, ...), so the window class
+    # alone can't identify Chrome; the owning exe name must match too.
     if entry.get("window_class") and win32gui.GetClassName(hwnd) != entry["window_class"]:
         return False
     if _process_exe_name(hwnd) not in [p.lower() for p in entry["process_names"]]:
@@ -120,30 +91,12 @@ def _find_app_windows(app_key: str, current_desktop_only: bool = True) -> list[i
 
 def _force_foreground(hwnd: int) -> None:
     """
-    SetForegroundWindow silently refuses to steal focus from an
-    unrelated foreground process (Windows' "foreground lock") unless
-    the calling process is the one that most recently handled real
-    user input -- which our listener genuinely is (it just handled the
-    voice/hotkey trigger). AttachThreadInput is the standard technique
-    for this. (A synthetic Alt-key tap was tried here too as an extra
-    "belt and suspenders" measure, but it fires on whatever window
-    currently has real focus -- in VS Code, and plenty of other apps,
-    a lone Alt press toggles menu-bar focus as a side effect, which
-    caused Chrome to end up focused-but-behind VS Code visually. Not
-    worth the side effect given AttachThreadInput alone should suffice
-    here.)
+    Raise hwnd to the foreground; never raises.
 
-    AttachThreadInput can itself legitimately fail -- confirmed
-    directly: "(5, 'AttachThreadInput', 'Access is denied.')" attaching
-    to a differently-privileged foreground window (an elevated process,
-    the secure desktop, ...). That crashed the whole caller before this
-    try/except existed -- caught by main.py's crash-recovery, but still
-    a real command failing mid-flight over something that should just
-    degrade. Never raises now: falls back to a plain SetForegroundWindow
-    (works often enough on its own even without the attach dance), and
-    failing that, BringWindowToTop -- worst case the window is merely
-    visible (already ensured above via ShowWindow) rather than truly
-    focused.
+    AttachThreadInput borrows the listener's recent-input status to get past the foreground lock, but
+    fails "Access denied" against elevated windows -- hence the fallback to plain SetForegroundWindow,
+    then BringWindowToTop. No synthetic Alt tap: it toggles menu-bar focus in VS Code and others.
+    See docs/decisions/screens-windows.md.
     """
     if win32gui.IsIconic(hwnd):
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
@@ -178,19 +131,14 @@ def _force_foreground(hwnd: int) -> None:
                 pass
 
 
-# One shared tracker across every focus_or_launch_app call -- see
-# window_context.CycleTracker's docstring for why the candidate list is
-# frozen per cycle rather than re-ranked on each repeat.
+# One shared tracker across every focus_or_launch_app call (see window_context.CycleTracker).
 _cycle = window_context.CycleTracker()
 
 
 def _app_hint_stopwords(app_key: str) -> "frozenset[str]":
     """
-    Extra words to strip from a voice hint before matching it against
-    window titles -- the app's own name and process-name stems carry no
-    disambiguating information (every candidate window's title tends to
-    contain them), e.g. "bring up the chrome window with the football"
-    for app_key "chrome" should leave just {"football"}.
+    Words to strip from a voice hint before matching window titles: the app's own name and
+    process-name stems appear in every candidate title, so they carry no disambiguating information.
     """
     words = {app_key.replace("_", " ")}
     for name in APPS.get(app_key, {}).get("process_names", ()):
@@ -203,19 +151,12 @@ def _app_hint_stopwords(app_key: str) -> "frozenset[str]":
 
 def _choose_window(app_key: str, windows: "list[int]", hint_text: str) -> int:
     """
-    Replaces the old windows[0] -- picks among several open windows of
-    the same app using (in order of precedence) a title hint from the
-    utterance, whether it's actually visible right now, the monitor
-    currently in use, and recency -- see window_context.rank_windows.
-    Repeating the same request shortly after cycles to the next-best
-    candidate instead of asking a clarifying question out loud.
+    Pick among several windows of one app: title hint, visibility, current monitor, recency
+    (window_context.rank_windows). A repeated request cycles to the next-best candidate.
     """
     infos = window_context.enrich_windows(windows)
     if not infos:
-        # Every candidate hwnd went stale between _find_app_windows'
-        # enumeration and here -- fall back to the raw (now-unenriched)
-        # first entry rather than crash; _force_foreground already
-        # tolerates a hwnd that's since become invalid.
+        # Every candidate went stale between enumeration and here; _force_foreground tolerates a dead hwnd.
         return windows[0]
 
     hint_tokens = window_context.extract_hints(hint_text, _app_hint_stopwords(app_key))
@@ -228,17 +169,9 @@ def _choose_window(app_key: str, windows: "list[int]", hint_text: str) -> int:
 
 def focus_or_launch_app(app_key: str, hint_text: str = "") -> Outcome:
     """
-    Only considers/launches on the *current* virtual desktop -- a
-    matching window on a different desktop doesn't count as "already
-    up"; a fresh instance is opened here instead of yanking the
-    existing one across (SetForegroundWindow on a window on another
-    desktop makes Windows switch your active desktop to follow it,
-    which is not what "open X" should silently do to you).
-
-    hint_text is the raw utterance (optional, defaults to "" for any
-    caller that doesn't have one) -- used only to disambiguate which
-    window to raise when several of the app are open; it plays no part
-    in deciding *whether* to launch a fresh instance.
+    Only the *current* virtual desktop counts: a window on another desktop isn't "already up"
+    (focusing it would switch desktops), so a fresh instance opens here. hint_text (raw utterance)
+    only picks which window to raise when several are open, never whether to launch.
     """
     if app_key not in APPS:
         return Outcome(phrases.pick("app_not_registered", app=app_key), "failed")
@@ -275,11 +208,7 @@ def minimize_app(app_key: str) -> Outcome:
 
 
 def maximize_app(app_key: str) -> Outcome:
-    """
-    Same shape as minimize_app -- only ever acts on an already-open
-    window (current desktop only), never launches a fresh one just to
-    maximize it.
-    """
+    """Like minimize_app: only acts on an already-open window on the current desktop, never launches."""
     if app_key not in APPS:
         return Outcome(phrases.pick("app_not_registered", app=app_key), "failed")
     windows = _find_app_windows(app_key, current_desktop_only=True)
@@ -291,26 +220,15 @@ def maximize_app(app_key: str) -> Outcome:
 
 
 _REPO_FUZZY_CUTOFF = 0.72
-# Looser than fuzzy_match.py's own 0.80 default -- justified by a much
-# lower-severity failure mode. The candidate set here is only ever
-# whatever VS Code windows are actually open (a handful, not "any
-# English word"), so a wrong pick means focusing a different real,
-# already-open repo -- never inventing content the way a broader
-# whole-transcript repair risked (see fuzzy_match.py's module
-# docstring for that test).
+# Looser than fuzzy_match's 0.80: candidates are only open VS Code windows, so a wrong pick just
+# focuses another real repo. See docs/decisions/transcription.md.
 
 
 def _best_fuzzy_repo_match(normalized_query: str, candidates: "list[tuple[int, str]]"):
     """
-    Pure matching logic behind the fallback below, kept separate from
-    the EnumWindows call so it's testable without a real window manager
-    (see CLAUDE.md: tests run with no window manager present).
-
-    `candidates` is a list of (hwnd, normalized_title) pairs -- every
-    open Code.exe window the exact substring check already failed to
-    place. Scores each title's word n-grams (see fuzzy_match.ngrams)
-    against the spoken phrase and returns the hwnd of the best-scoring
-    one, or None if nothing clears _REPO_FUZZY_CUTOFF.
+    Pure matching logic for focus_vscode_repo's fallback (testable with no window manager).
+    candidates: (hwnd, normalized_title) pairs the exact substring check failed to place. Returns the
+    hwnd of the best title n-gram scoring >= _REPO_FUZZY_CUTOFF, else None.
     """
     best_hwnd = None
     best_ratio = 0.0
@@ -327,22 +245,10 @@ def _best_fuzzy_repo_match(normalized_query: str, candidates: "list[tuple[int, s
 
 def focus_vscode_repo(repo_name: str) -> Outcome:
     """
-    repo_name is free text (can't pre-register every repo), matched
-    as a substring against open Code.exe window titles -- inherently
-    safe regardless of the string: worst case is focusing the wrong
-    window if some other title happens to match, never anything
-    destructive. Unlike focus_or_launch_app, this *will* cross virtual
-    desktops if that's where the match is -- there's no "launch fresh"
-    fallback for an arbitrary repo the way there is for a registered
-    app, and "go to X" implies actually navigating there.
-
-    Falls back to a fuzzy match (_best_fuzzy_repo_match) when no window
-    title contains repo_name as an exact substring -- Whisper mishears
-    repo names it was never primed on, and priming them was tried and
-    reverted (see main.py's TRANSCRIBE_HOTWORDS comment for why: it
-    caused real false dispatches from near-silent audio). Correcting
-    after the fact, against real open windows only, doesn't share that
-    failure mode.
+    repo_name is free text substring-matched against open Code.exe titles; the worst case is focusing
+    the wrong window. Unlike focus_or_launch_app this crosses virtual desktops ("go to X" navigates).
+    No exact match -> fuzzy fallback against real windows only; priming Whisper with repo names
+    caused false dispatches (docs/decisions/transcription.md).
     """
     normalized = repo_name.lower().replace("_", " ").replace("-", " ")
     found: list[int] = []
@@ -375,13 +281,7 @@ def focus_vscode_repo(repo_name: str) -> Outcome:
 
 
 def switch_desktop(direction: str) -> Outcome:
-    """
-    Simulates Windows' own built-in Ctrl+Win+Right/Left shortcut via
-    synthetic key events -- deliberately not using any undocumented
-    COM interface for this (the class of API this project avoided for
-    desktop detection too, see virtual_desktop.py). Absolute desktop
-    numbers aren't supported -- no stable public API for that.
-    """
+    """Synthesizes the built-in Ctrl+Win+Left/Right; no absolute desktop numbers (no stable public API)."""
     vk_arrow = win32con.VK_RIGHT if direction == "next" else win32con.VK_LEFT
     win32api.keybd_event(win32con.VK_LWIN, 0, 0, 0)
     win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
@@ -394,13 +294,7 @@ def switch_desktop(direction: str) -> Outcome:
 
 
 def snap_window(direction: str) -> Outcome:
-    """
-    Simulates Windows' own built-in Win+Left/Right snap shortcut --
-    same synthetic-key approach as switch_desktop, and for the same
-    reason: a documented, built-in OS behavior, not anything bespoke.
-    Always acts on whatever currently has focus, same as the real
-    shortcut does -- no app parameter, nothing to target.
-    """
+    """Synthesizes Win+Left/Right on whatever has focus, so there is no app parameter."""
     vk_arrow = win32con.VK_LEFT if direction == "left" else win32con.VK_RIGHT
     win32api.keybd_event(win32con.VK_LWIN, 0, 0, 0)
     win32api.keybd_event(vk_arrow, 0, 0, 0)
@@ -417,18 +311,10 @@ def _tap_media_key(vk_code: int) -> None:
 
 def _apply_volume_amount(hint_text: str, step_sign: int) -> "Outcome | None":
     """
-    Shared by volume_up/volume_down. Returns the Outcome to use if the
-    utterance carried a parseable amount, or None if it didn't -- the
-    caller's cue to fall back to the plain single-tap behaviour, which
-    stays completely unchanged for the common "turn it up"/"turn it
-    down" case with no amount said.
-
-    An *absolute* amount ("set the volume to 30") is applied exactly as
-    given, regardless of step_sign -- confirmed live that this phrasing
-    fast-path matches volume_up's own seeds (~0.83-0.85 cosine) purely
-    because of surface similarity to "turn the volume up", not because
-    it means "up"; direction only matters for the *relative* case ("by
-    10"), where step_sign says which of volume_up/volume_down asked.
+    Shared by volume_up/volume_down. Returns the Outcome if the utterance carried a parseable amount,
+    else None (caller falls back to a single key tap). An absolute amount ("set the volume to 30") is
+    applied as given whatever step_sign is -- it fast-path matches volume_up's seeds by surface
+    similarity only; step_sign matters just for relative amounts ("by 10").
     """
     amount = slots.parse_amount(hint_text)
     if amount is None:
@@ -481,21 +367,16 @@ def media_previous_track() -> Outcome:
 
 
 def lock_workstation() -> Outcome:
-    """
-    user32!LockWorkStation -- the documented, direct API for this
-    (used by Win+L itself), rather than simulating that key combo.
-    """
+    """user32!LockWorkStation directly, not a simulated Win+L."""
     ctypes.windll.user32.LockWorkStation()
     return Outcome(phrases.pick("lock"), "ok")
 
 
-# A word that has to actually be *said* before restart_explorer acts --
-# see its docstring for why the embedding match alone isn't enough.
+# Must actually be *said* before restart_explorer acts (see its docstring).
 _EXPLORER_WORDS = {"explorer", "taskbar", "shell"}
 
-# Undocumented but long-stable: what the taskbar's own Ctrl+Shift+
-# right-click "Exit Explorer" entry posts to itself -- a clean shutdown
-# that saves tray/taskbar state, rather than a kill.
+# Undocumented but stable: what the taskbar's Ctrl+Shift+right-click "Exit Explorer" posts to itself
+# (a clean exit that saves tray state, not a kill).
 _WM_EXIT_EXPLORER = win32con.WM_USER + 436
 
 
@@ -518,10 +399,8 @@ def _shell_tray_hwnd() -> int:
 
 def _user_environment() -> "dict[str, str] | None":
     """
-    The user's default environment, built fresh from their profile --
-    not this process's own, which a relaunched shell would otherwise
-    inherit and hand down to every app started from the taskbar for the
-    rest of the logon. None (inherit, the lesser evil) if it can't be built.
+    Default environment built from the user's profile, not this process's (a relaunched shell would
+    hand ours to every taskbar-launched app). None (inherit) if it can't be built.
     """
     try:
         token = win32security.OpenProcessToken(
@@ -534,32 +413,14 @@ def _user_environment() -> "dict[str, str] | None":
 
 def restart_explorer(hint_text: str = "") -> Outcome:
     """
-    "Restart Windows Explorer" -- the same thing Task Manager's Restart
-    button does for the shell: stop explorer.exe (taskbar, Start menu,
-    desktop) and bring it back.
+    Restart the shell like Task Manager's Restart: stop explorer.exe, bring it back.
 
-    Only acts when the utterance actually names the shell
-    (_EXPLORER_WORDS, or "start menu"). Checked against the real
-    embedder before shipping: "restart my computer" (0.84), "restart
-    the computer" (0.86) and "restart windows" (0.91) all clear the
-    0.80 fast-path threshold against this action's seeds, and none of
-    them mean this. Same guard on both paths, since it lives here
-    rather than in either resolver -- fail closed with an honest "I
-    can't restart the machine" instead.
-
-    Clean exit first (_WM_EXIT_EXPLORER), a kill only if that's ignored.
-    Winlogon restarts a *killed* shell on its own (AutoRestartShell) but
-    not a cleanly exited one, so it gets a moment to do that before one
-    is launched here -- a second explorer.exe started while a shell
-    already exists just opens a stray folder window. Never claims
-    success without seeing the taskbar come back, and drops
-    virtual_desktop's cached COM managers once it has, since they were
-    connected to the shell that just went away.
-
-    The one action here that closes anything: open File Explorer
-    windows go down with the shell (unless explorer's own "launch
-    folder windows in a separate process" is on). That's inherent to
-    restarting it, and what was asked for.
+    Acts only when the utterance names the shell (_EXPLORER_WORDS or "start menu"): "restart my
+    computer/the computer/windows" (0.84/0.86/0.91) clear the 0.80 fast-path threshold, so the guard
+    lives here to cover both paths. Clean exit first, kill only if ignored; Winlogon's AutoRestartShell
+    respawns only a killed shell, so wait before launching one (a second explorer.exe opens a stray
+    folder window). ok only once the taskbar is back, then virtual_desktop.invalidate(). Open folder
+    windows go down with the shell. See docs/decisions/system-actions.md.
     """
     lowered = hint_text.lower()
     if not (set(re.findall(r"[a-z]+", lowered)) & _EXPLORER_WORDS or "start menu" in lowered):
@@ -597,14 +458,9 @@ def restart_explorer(hint_text: str = "") -> Outcome:
 
 def set_timer(hint_text: str = "") -> Outcome:
     """
-    "Set a timer for ten minutes" / "remind me in an hour to stretch" --
-    duration and an optional label are both lexical hints pulled from
-    the raw utterance (slots.parse_duration / slots.extract_reminder_
-    label), the same zero-schema-cost pattern describe_screen's screen
-    hint and volume_up/volume_down's amount already use. The actual
-    scheduling lives in timers.py, a leaf module this one just calls
-    into and translates the result out of, the same relationship this
-    file already has with monitors.resolve_monitor_mention.
+    "Set a timer for ten minutes" / "remind me in an hour to stretch": duration and optional label are
+    lexical hints from the raw utterance (slots.parse_duration/extract_reminder_label); scheduling
+    lives in timers.py, a leaf module.
     """
     seconds = slots.parse_duration(hint_text)
     if seconds is None:
@@ -615,11 +471,7 @@ def set_timer(hint_text: str = "") -> Outcome:
 
 
 def cancel_timer(hint_text: str = "") -> Outcome:
-    """
-    "Cancel the timer" / "cancel my stretch reminder" -- see
-    timers.cancel_most_recent for how a bare cancel (no label) picks
-    which timer, when more than one is running.
-    """
+    """"Cancel the timer" / "cancel my stretch reminder"; a bare cancel's choice: timers.cancel_most_recent."""
     label = slots.extract_reminder_label(hint_text)
     cancelled = timers.cancel_most_recent(label)
     if cancelled is None:
@@ -628,7 +480,7 @@ def cancel_timer(hint_text: str = "") -> Outcome:
 
 
 def list_timers() -> Outcome:
-    """"How much time is left" / "what timers do I have" -- read-only, same class as now_playing/count_app_windows."""
+    """Read-only: "how much time is left" / "what timers do I have"."""
     active = timers.list_active()
     if not active:
         return Outcome(phrases.pick("timer_list_none"), "ok")
@@ -645,14 +497,7 @@ _DISK_WORDS = {"disk", "storage", "space", "drive"}
 
 
 def _detect_status_topics(hint_text: str) -> "list[str]":
-    """
-    Which of battery/memory/disk was actually asked about, from the raw
-    utterance -- another zero-schema-cost lexical hint, same pattern as
-    monitors.resolve_monitor_mention's word sets. No recognized topic
-    word at all ("how am I doing") reports all three rather than
-    guessing wrong or declining -- a query action erring toward saying
-    more, not less.
-    """
+    """Which of battery/memory/disk the utterance names (lexical hint); no topic word -> all three."""
     words = set(re.findall(r"[a-z]+", hint_text.lower()))
     topics = []
     if words & _BATTERY_WORDS:
@@ -684,10 +529,7 @@ def _memory_fact() -> str:
 
 
 def _disk_fact(hint_text: str) -> str:
-    # Named drive letter in the utterance ("how much space on D") wins;
-    # otherwise the system drive Windows itself is installed on --
-    # os.environ is what Windows itself uses to answer "which drive is
-    # the system on", not an assumption that it's always C.
+    # A named drive letter ("space on D") wins; else the system drive (SystemDrive), not assumed C.
     named = re.search(r"\b([a-z])\s*(?:drive|:)\b", hint_text.lower())
     drive = f"{named.group(1).upper()}:/" if named else os.environ.get("SystemDrive", "C:") + "/"
     try:
@@ -699,16 +541,9 @@ def _disk_fact(hint_text: str) -> str:
 
 def system_status(hint_text: str = "") -> Outcome:
     """
-    "How's my battery" / "how much memory am I using" / "is my disk
-    full" -- one action covering all three (psutil, already a
-    dependency, used today only for process names), disambiguated by
-    which topic word is actually in the utterance -- see
-    _detect_status_topics. Always "ok": a query that gets a true,
-    honest answer has succeeded at being a query even when the number
-    isn't good news (a nearly-full disk is still a real, correct
-    answer) -- the one exception is no battery detected at all, which
-    still reports whatever other topics were asked about rather than
-    failing the whole request over one missing sensor.
+    "How's my battery" / "how much memory am I using" / "is my disk full" via psutil, by topic word
+    (_detect_status_topics). Always "ok": a true answer, even bad news, is a successful query; a
+    missing battery still reports the other topics asked about.
     """
     topics = _detect_status_topics(hint_text)
     facts = []
@@ -728,17 +563,9 @@ def system_status(hint_text: str = "") -> Outcome:
     return Outcome(phrases.pick("system_status", summary="; ".join(facts)), "ok")
 
 
-# Windows' own default location for a screenshot -- PrintScreen, Snipping
-# Tool, and Win+Shift+S all save here already, so a screenshot Jarvis
-# takes shows up alongside every other one the user already knows to
-# look for, rather than a project-internal folder nobody would think
-# to check.
-#
-# Asked of the shell (the Screenshots known folder), not built from
-# Path.home(): OneDrive's folder backup moves Pictures to
-# %USERPROFILE%\OneDrive\Pictures, and the hardcoded path once saved
-# every screenshot into a stale ~\Pictures\Screenshots nobody looks in
-# -- "Saved, sir." and no file where Windows puts the rest.
+# Windows' default screenshot folder, asked of the shell (known folder), not Path.home(): OneDrive
+# folder backup relocates Pictures, so a hardcoded path saves where nobody looks.
+# See docs/decisions/system-actions.md.
 _FOLDERID_SCREENSHOTS = "{B7BEDE81-DF94-4682-A7D8-57A52620B86F}"
 
 
@@ -758,12 +585,8 @@ SCREENSHOTS_DIR = _screenshots_dir()
 
 def open_snipping_tool() -> Outcome:
     """
-    "Take a screenshot" / "open snipping tool" -- Win+Shift+S, the same
-    synthetic-built-in-shortcut precedent switch_desktop/snap_window
-    already use, rather than launching Snipping Tool's own executable
-    directly: this is the exact gesture that opens the region-select
-    overlay, not just the app window. Always "ok" -- like every other
-    synthetic-key action here, there's no OS feedback to verify against.
+    Win+Shift+S (the region-select overlay), not the Snipping Tool exe. Always "ok": synthetic keys
+    give no OS feedback to verify.
     """
     win32api.keybd_event(win32con.VK_LWIN, 0, 0, 0)
     win32api.keybd_event(win32con.VK_SHIFT, 0, 0, 0)
@@ -786,19 +609,15 @@ def _save_screenshot(image, prefix: str) -> "Path | None":
         return None
 
 
-# "Screenshot both screens" / "all my screens" -- the one way to still
-# get every monitor in one image.
+# "Screenshot both screens" / "all my screens": the one way to capture every monitor in one image.
 _ALL_SCREENS_WORDS = {"both", "all", "every"}
 
 
 def _screenshot_target(hint_text: str, monitors_list: "list") -> "tuple[str | None, str | None]":
     """
-    (monitor_key, decline_phrase_key). A key of None with no decline
-    means every screen. A named screen wins (resolved by
-    monitors.resolve_monitor_mention, same as describe_screen and
-    move_to_monitor); otherwise the one the focused window is on, then
-    the one under the mouse -- and only if neither can be told, every
-    screen, rather than a guess at one.
+    (monitor_key, decline_phrase_key); key None with no decline = every screen. Precedence: named
+    screen (monitors.resolve_monitor_mention), focused window's monitor, monitor under the mouse; if
+    none can be told, every screen rather than a guess.
     """
     words = set(hint_text.lower().replace("'", "").split())
     if len(monitors_list) <= 1 or words & _ALL_SCREENS_WORDS:
@@ -821,13 +640,8 @@ def _screenshot_target(hint_text: str, monitors_list: "list") -> "tuple[str | No
 
 def screenshot_full(hint_text: str = "") -> Outcome:
     """
-    "Take a screenshot" -- a silent grab of one whole screen, saved with
-    no UI at all, unlike open_snipping_tool's interactive overlay. Which
-    screen: see _screenshot_target -- the focused one by default, a
-    named one ("screenshot my laptop screen") if said, every screen
-    only when asked for ("both screens") or when there's just one.
-
-    hint_text is the raw utterance (same convention as describe_screen's).
+    Silent grab of one screen saved with no UI (unlike open_snipping_tool); which screen:
+    _screenshot_target. hint_text is the raw utterance.
     """
     monitors_list = monitors.list_monitors()
     target_key, decline = _screenshot_target(hint_text, monitors_list)
@@ -857,17 +671,9 @@ def screenshot_full(hint_text: str = "") -> Outcome:
 
 def screenshot_window() -> Outcome:
     """
-    "Screenshot this window" -- just the focused window's own bounds
-    (win32gui.GetWindowRect, the same live-bounds call move_window_to_
-    monitor's own postcondition check uses), not the whole screen.
-    Named after what's actually in it (app_titles.describe_title, the
-    same per-app title cleanup describe_screen already uses) rather
-    than a bare timestamp, so the file is identifiable at a glance
-    later without having to open it first.
-
-    The rect is read in physical pixels (monitors.physical_pixels) and
-    grabbed from every screen: the DPI-virtualized rect plus a
-    primary-only grab saved solid black for any window on the laptop.
+    Screenshot of the focused window's own bounds, named by app_titles.describe_title. The rect is read
+    in physical pixels (monitors.physical_pixels) and grabbed from all screens: a DPI-virtualized rect
+    with a primary-only grab saved solid black for windows on the laptop.
     """
     fg_hwnd = win32gui.GetForegroundWindow()
     if not fg_hwnd or not win32gui.IsWindow(fg_hwnd):
@@ -889,7 +695,7 @@ def screenshot_window() -> Outcome:
 
 
 def count_app_windows(app_key: str) -> Outcome:
-    """Counts across all desktops -- "how many X are open" is naturally system-wide, not scoped to the current desktop."""
+    """Counts across all desktops ("how many X are open" is system-wide)."""
     if app_key not in APPS:
         return Outcome(phrases.pick("app_not_registered", app=app_key), "failed")
     count = len(_find_app_windows(app_key, current_desktop_only=False))
@@ -902,20 +708,10 @@ def count_app_windows(app_key: str) -> Outcome:
 
 def now_playing() -> Outcome:
     """
-    "What's playing" -- reads Spotify's own window title, which only
-    ever carries "Artist - Track" while something is actually playing
-    (see app_titles.describe_spotify) -- there's no way to tell "paused"
-    apart from "nothing queued" from the title alone, so both degrade to
-    the same honest "can't tell" reply rather than guessing. Checked
-    system-wide (current_desktop_only=False), same reasoning as
-    count_app_windows -- "what's playing" is naturally not scoped to
-    whichever desktop happens to be active.
-
-    Every branch here is "ok" except the unregistered case: a query
-    that gets a true, honest answer ("not open", "can't tell what's
-    queued") has succeeded at being a query, even when the answer isn't
-    exciting -- only "I don't know Spotify at all" is a real failure to
-    service the request.
+    "What's playing": Spotify's title carries "Artist - Track" only while playing
+    (app_titles.describe_spotify); paused vs nothing queued is indistinguishable, so both reply "can't
+    tell". Checked on all desktops. Every branch is "ok" except unregistered: an honest answer is a
+    successful query.
     """
     if "spotify" not in APPS:
         return Outcome(phrases.pick("now_playing_no_spotify"), "failed")
@@ -935,10 +731,7 @@ _MONITOR_SPOKEN_NAMES = {
     "monitor_2": "your second monitor",
 }
 
-# Registry-key -> what to actually say. Falls back to a title-cased,
-# underscore-stripped version of the key for anything not listed here
-# (a discovered app, or a future curated one this map hasn't caught up
-# with yet) -- see _spoken_app_name.
+# Registry key -> spoken name; unlisted keys (discovered apps) get _spoken_app_name's title-casing.
 _APP_SPOKEN_NAMES = {
     "chrome": "Chrome",
     "discord": "Discord",
@@ -955,11 +748,7 @@ def _spoken_app_name(app_key: str) -> str:
     return _APP_SPOKEN_NAMES.get(app_key, app_key.replace("_", " ").title())
 
 
-# Reverse of APPS: exe name -> candidate app keys. Built once at import
-# (APPS is itself frozen at import -- see apps_registry.py) so
-# describe_screen doesn't have to check every registered app against
-# every window on the screen, an O(windows x apps) scan of psutil calls
-# for what is usually a 1-candidate lookup.
+# Reverse of APPS (exe name -> app keys), built once: avoids an O(windows x apps) scan per call.
 def _build_exe_to_app_keys() -> "dict[str, list[str]]":
     index: "dict[str, list[str]]" = {}
     for key, entry in APPS.items():
@@ -980,7 +769,7 @@ def _resolve_app_key_for_window(hwnd) -> "str | None":
 
 
 def _enumerate_all_windows() -> "list[int]":
-    """Every visible, titled top-level window -- the same first gate _matches_app applies, generalized to any app."""
+    """Every visible, titled top-level window -- _matches_app's first gate, for any app."""
     found: "list[int]" = []
     win32gui.EnumWindows(
         lambda hwnd, _: found.append(hwnd) if win32gui.IsWindowVisible(hwnd) and win32gui.GetWindowText(hwnd) else None,
@@ -989,12 +778,8 @@ def _enumerate_all_windows() -> "list[int]":
     return found
 
 
-# Shell/system windows that are visible+titled (so they'd otherwise show
-# up in a screen summary) but aren't anything a person would call an
-# "app". window_context's cloak filter catches most background shell
-# noise (confirmed live: Windows Input Experience, Shell Experience
-# Host), but Program Manager -- the desktop itself -- is neither cloaked
-# nor a registered app, so it needs its own exclusion here.
+# Visible+titled shell windows that aren't "apps": Program Manager (the desktop) is neither cloaked
+# nor registered, so window_context's cloak filter misses it.
 _SHELL_WINDOW_CLASSES = {"Progman", "WorkerW"}
 
 
@@ -1020,10 +805,8 @@ def _describe_screen_entries(monitor_key: "str | None") -> "list[tuple[str | Non
 
 def _count_by_app(entries: "list[tuple[str | None, str]]") -> "list[tuple[str, int]]":
     """
-    [(label, count), ...] in first-seen order. A registered app groups
-    by its spoken name (so three Chrome windows become one "three
-    Chrome" entry); an unregistered window is counted individually by
-    its own descriptor, since there's no app identity to group it under.
+    [(label, count), ...] in first-seen order. Registered apps group by spoken name; unregistered
+    windows count individually by descriptor.
     """
     counts: "dict[str, int]" = {}
     order: "list[str]" = []
@@ -1098,20 +881,9 @@ def _describe_named_screen(monitor_key: str) -> Outcome:
 
 def describe_screen(hint_text: str = "") -> Outcome:
     """
-    "What's on my screen" -- read-only, same class as count_app_windows.
-
-    With no screen named, describes the focused window plus a one-line
-    summary of the other screen (see _describe_focused_window). With a
-    screen named ("what's on my laptop screen", "what's on the
-    monitor"), describes that screen's contents grouped by app instead
-    (see _describe_named_screen) -- the focused window's own screen
-    counts as "named" here too, so asking about the screen you're
-    already looking at gets the grouped-by-app answer, not a repeat of
-    the single-window one.
-
-    hint_text is the raw utterance (optional, defaults to "" -- same
-    convention as focus_or_launch_app's hint_text): used only to notice
-    a named screen, never to change whether this runs at all.
+    "What's on my screen" -- read-only. No screen named: the focused window plus a one-line summary of
+    the other screen (_describe_focused_window). A screen named (including the focused window's own):
+    that screen's windows grouped by app (_describe_named_screen). hint_text only detects the name.
     """
     monitors_list = monitors.list_monitors()
     current_monitor = window_context.foreground_monitor_key()
@@ -1135,16 +907,9 @@ def describe_screen(hint_text: str = "") -> Outcome:
 
 def save_current_layout() -> None:
     """
-    A one-line snapshot of what's open across every monitor, written to
-    memory.json's "last_layout" key -- called once, at shutdown (see
-    main.py's _shutdown), so the *next* boot's morning_briefing below
-    can honestly say whether anything changed while Jarvis was down,
-    rather than guessing. Shutdown, not boot, is the correct write
-    point: it's the last true snapshot of the session that just ended,
-    which is what the next boot needs to compare against. An unclean
-    shutdown (crash, kill) just means the snapshot goes stale until the
-    next clean one -- a known, low-stakes gap, not worth a second write
-    path for.
+    One-line snapshot of what's open, stored as memory "last_layout" at shutdown (main._shutdown) so
+    the next boot's morning_briefing can say whether anything changed. An unclean exit just leaves a
+    stale snapshot.
     """
     entries = _describe_screen_entries(None)
     summary = _phrase_app_counts(_count_by_app(entries))
@@ -1153,17 +918,9 @@ def save_current_layout() -> None:
 
 def _time_of_day_bucket(hour: int) -> str:
     """
-    Pure on purpose -- takes the hour rather than calling
-    datetime.datetime.now() itself, so the four boundaries are directly
-    testable without mocking the clock (same reasoning as slots.py's
-    parsers staying pure). Boundaries match common usage, not sunrise/
-    sunset: a 2am "good evening" would read as more broken than a 5am
-    one landing in "night" instead of "morning". Returns a bare bucket
-    name, not a phrase key -- morning_briefing below does the dispatch
-    to phrases.pick with a literal string argument per branch, so
-    test_phrases.py's "every pool gets picked somewhere" source scan
-    (which only matches a quoted string directly inside the call) can
-    actually see these keys being used.
+    Pure (takes the hour, no clock mock needed); boundaries follow common usage, not sunrise. Returns
+    a bucket name: morning_briefing picks phrases with literal keys so test_phrases.py's source scan
+    (which matches only a quoted string inside the call) can see them.
     """
     if 5 <= hour < 12:
         return "morning"
@@ -1176,24 +933,10 @@ def _time_of_day_bucket(hour: int) -> str:
 
 def morning_briefing() -> str:
     """
-    Composed once at boot (see main.py, replacing the old flat "boot"
-    phrase) -- never a dispatchable action, so it isn't in ACTIONS/
-    _NO_PARAM_ACTIONS and costs nothing in the LLM schema. Reuses
-    system_status/describe_screen's own building blocks rather than
-    re-deriving battery or window facts a second way.
-
-    memory.json also defines "notes" and "preferences" keys, and
-    neither is mentioned here -- nothing in this project writes to
-    either one yet (both are placeholders for a feature that was never
-    built), so there is nothing true to report; inventing content to
-    fill them out would be a guess dressed up as a fact, which this
-    project's own battery-sensor handling (_battery_fact's "honest
-    omission, not a guess") already treats as the wrong move. "Still
-    where you left them" is only ever said when the current layout
-    genuinely matches the snapshot save_current_layout took at the
-    *previous* shutdown -- a fresh boot with a changed desktop, or no
-    prior snapshot at all, gets the plain current-state phrasing
-    instead.
+    Boot greeting composed from real state; not an ACTIONS entry. "Still where you left them" is said
+    only when the layout matches save_current_layout's snapshot from the previous shutdown. memory
+    "notes"/"preferences" are never mentioned: nothing writes them, and inventing facts is a guess.
+    See docs/decisions/control-lifecycle.md.
     """
     bucket = _time_of_day_bucket(datetime.datetime.now().hour)
     if bucket == "morning":
@@ -1223,16 +966,9 @@ def morning_briefing() -> str:
 
 def llm_screen_context() -> "str | None":
     """
-    A short, terse description of the focused window for injection into
-    the LLM fallback's Context message (see llm_intent._build_messages)
-    -- plain text the model reads, never spoken, so no phrases.pick()
-    here. Returns None when there's nothing useful to report (no usable
-    foreground window), same guard as describe_screen's own.
-
-    Deliberately minimal -- this costs real prefill tokens on every call
-    it's included in (see main.py's deictic gate, which decides whether
-    to call this at all), so it's one compact line, not a full
-    describe_screen-style reply.
+    Terse one-line description of the focused window for the LLM fallback's Context message
+    (llm_intent._build_messages); never spoken. None when there's no usable foreground window. Kept
+    minimal: it costs prefill tokens (main.py's deictic gate decides whether to call it).
     """
     fg_hwnd = win32gui.GetForegroundWindow()
     if not fg_hwnd or not win32gui.IsWindow(fg_hwnd):
@@ -1250,37 +986,12 @@ def llm_screen_context() -> "str | None":
 
 def move_window_to_monitor(hint_text: str = "") -> Outcome:
     """
-    "Move this to my laptop screen" -- moves the FOREGROUND window to a
-    named monitor (no app parameter, acts on whatever has focus, same
-    precedent as snap_window). Target is resolved lexically from the
-    raw utterance via monitors.resolve_monitor_mention, same mechanism
-    as focus_or_launch_app's window hint and describe_screen's screen
-    hint -- zero prompt-token cost, works identically on the fast path
-    and the LLM path.
-
-    Deterministic geometry (SetWindowPos into the target's work_rect via
-    monitors.plan_move_rect), not a synthetic Win+Shift+Arrow chord --
-    a deliberate deviation from switch_desktop/snap_window's "simulate
-    the OS's own shortcut" precedent. Verified live on the reference
-    machine: the two monitors are stacked *vertically* and overlap
-    horizontally, so Left/Right is geometrically ambiguous and Windows
-    publishes no Up/Down monitor-move shortcut -- a named target has to
-    be addressed by geometry, there's no key combination that means "the
-    laptop" regardless of physical arrangement. See README's decision
-    log for the fuller justification.
-
-    A minimized foreground window is declined rather than moved: its
-    GetWindowPlacement rect can't be verified against a real monitor
-    (the iconic sentinel maps to none), and this is a near-dead path in
-    practice since a minimized window is essentially never foreground.
-    A maximized window is restored, moved, and re-maximized -- calling
-    SetWindowPos directly on a maximized window snaps it straight back
-    to the *original* monitor, a well-known multi-monitor trap.
-
-    Never claims success without checking: after moving, the window's
-    actual landing monitor is re-read and compared against the target --
-    only a match gets the success phrase, matching this project's
-    fail-closed convention for anything correctness-adjacent.
+    "Move this to my laptop screen": moves the FOREGROUND window to a named monitor (resolved via
+    monitors.resolve_monitor_mention). SetWindowPos into the target work_rect, not Win+Shift+Arrow:
+    stacked monitors make Left/Right ambiguous. Minimized windows are declined; maximized ones are
+    restored, moved, re-maximized (SetWindowPos on a maximized window snaps back to the old monitor).
+    Reports ok only if the window actually lands on the target monitor.
+    See docs/decisions/screens-windows.md and feedback-outcome.md.
     """
     monitors_list = monitors.list_monitors(force_refresh=True)
     fg_hwnd = win32gui.GetForegroundWindow()
@@ -1314,18 +1025,8 @@ def move_window_to_monitor(hint_text: str = "") -> Outcome:
     original_placement = win32gui.GetWindowPlacement(fg_hwnd)
     is_maximized = original_placement[1] == win32con.SW_SHOWMAXIMIZED
 
-    # ShowWindow/SetWindowPos only ever POST a request to the target
-    # window's message queue -- they return before a cross-process
-    # window has necessarily finished acting on it. Confirmed as a real
-    # bug here: calling ShowWindow(SW_MAXIMIZE) immediately after
-    # SetWindowPos, with no wait for the reposition to actually land,
-    # let Windows decide which monitor to re-maximize onto based on
-    # where the window *still* was -- so the whole sequence completed
-    # "successfully" while the window silently stayed on the original
-    # monitor. `_poll_until` is the fix: wait for each step's
-    # effect to actually be observable before trusting it and moving on
-    # to the next one, with a short budget rather than a single
-    # immediate check.
+    # ShowWindow/SetWindowPos only POST to the target's queue: poll for each step's effect before the
+    # next, or re-maximizing picks the monitor the window is still on.
     try:
         source_rect = original_placement[4]  # rcNormalPosition -- correct even while maximized/minimized
         source_monitor = by_key.get(monitors.monitor_key_for_rect(source_rect))
@@ -1357,12 +1058,8 @@ def move_window_to_monitor(hint_text: str = "") -> Outcome:
             pass
         return Outcome(phrases.pick("move_monitor_failed"), "failed")
 
-    # Final postcondition -- checked against GetWindowRect (the window's
-    # actual current bounds), not rcNormalPosition, since a maximized
-    # window's normal-position rect is meaningless for "which monitor is
-    # it showing on right now". Never claims success without this: fail
-    # closed, matching the rest of this project's correctness-adjacent
-    # checks.
+    # Postcondition from GetWindowRect (current bounds), not rcNormalPosition, which is meaningless
+    # while maximized. Fail closed.
     if not _poll_until(lambda: monitors.monitor_key_for_rect(win32gui.GetWindowRect(fg_hwnd)) == target_key):
         return Outcome(phrases.pick("move_monitor_failed"), "failed")
 
@@ -1397,10 +1094,8 @@ ACTIONS = {
     "screenshot_window": screenshot_window,
 }
 
-# Actions that take no parameter at all -- system/media controls that
-# always act on the whole system or whatever currently has focus, never
-# a specific registered app. Shared between dispatch_llm_action and
-# parse_fast_path_intent so the two stay in sync automatically.
+# Actions with no schema parameter; shared by dispatch_llm_action and parse_fast_path_intent so they
+# stay in sync.
 _NO_PARAM_ACTIONS = (
     "volume_up",
     "volume_down",
@@ -1425,38 +1120,10 @@ _NO_PARAM_ACTIONS = (
 
 def dispatch_llm_action(parsed: dict, text: str = "") -> Outcome:
     """
-    Takes an already-validated dict from llm_intent.infer() (action,
-    app, direction, repo -- app/direction/repo may be "none"/"" when
-    not applicable) and calls the matching ACTIONS entry with the
-    right argument. The single place that knows each action's calling
-    convention, so main.py doesn't need its own if/elif per action.
-
-    text is the raw utterance that produced `parsed` -- optional (default
-    "" so every existing single-argument call site keeps working
-    unchanged) and used by several actions as a free-text hint, never
-    anything schema-carried: focus_or_launch_app (which window to raise
-    when several of the same app are open), describe_screen (which
-    screen to describe, if one was named), move_to_monitor (which screen
-    to send the focused window to), volume_up/volume_down (how much to
-    change by, or an exact target -- see slots.parse_amount), and
-    set_timer/cancel_timer (a duration and an optional label -- see
-    slots.parse_duration/extract_reminder_label), and restart_explorer
-    (whether the shell was actually named), and screenshot_full (which
-    screen to capture, if one was named). The no-param ones
-    among these (describe_screen, move_to_monitor, volume_up,
-    volume_down, set_timer, cancel_timer) stay in _NO_PARAM_ACTIONS for
-    parse_fast_path_intent's sake (their fast-path label carries no
-    parameter -- see that function), but need their own branch here
-    since the *Python* call takes an argument even though the *schema*
-    doesn't; _NO_PARAM_ACTIONS itself still means "zero Python args" for
-    everything else in it.
-
-    Always returns an Outcome. Every real action in ACTIONS returns one
-    directly now, but a bare `str` (from a not-yet-converted action, or
-    a test's monkeypatched stand-in -- see test_actions.py, which mocks
-    ACTIONS entries with plain lambdas returning "ok") is normalized to
-    Outcome(text, "ok") here rather than assumed away, so neither needs
-    to change in lockstep with the other.
+    Dispatch an llm_intent.infer()-validated dict (action/app/direction/repo) to its ACTIONS entry;
+    the one place that knows each calling convention. text is the raw utterance, passed as a free-text
+    hint (never schema-carried) to actions taking hint_text (see the elif list); some _NO_PARAM_ACTIONS
+    take it in Python though not in the schema. Always returns an Outcome (a bare str -> "ok").
     """
     action = parsed["action"]
     if action == "focus_or_launch_app":

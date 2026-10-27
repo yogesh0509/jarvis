@@ -1,11 +1,7 @@
 """
-Tests for timers.py's scheduling logic. tts.speak/earcons.play are
-mocked throughout -- both are real, working calls that would try to
-synthesize and play real audio through a real device, exactly the kind
-of thing CLAUDE.md's "no audio device" test constraint exists to keep
-out of this suite. memory.py's own persistence is real (redirected to
-a tmp_path, same isolation test_memory.py uses), not mocked, since
-persisting across a restart is the actual behavior worth proving.
+Tests for timers.py scheduling. tts.speak/earcons.play are mocked (hermetic);
+memory.py persistence is real, redirected to a tmp_path, since surviving a
+restart is the behavior under test.
 """
 
 import time

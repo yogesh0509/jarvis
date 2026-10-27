@@ -1,8 +1,6 @@
 """
-Tests for app_titles' per-app title parsers -- table-driven over titles
-captured live from the real machine (see actions.describe_screen /
-window_context.py's docstrings for the same "validated against live
-titles" convention), plus garbage inputs no parser may raise on.
+Table-driven tests for app_titles' per-app title parsers over titles captured live,
+plus garbage inputs no parser may raise on.
 """
 
 import pytest

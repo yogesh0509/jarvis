@@ -1,20 +1,13 @@
 """
-Standalone benchmark for the local LLM intent fallback (llm_intent.py,
-wired into main.py). Kept as a re-validation tool, not part of the live
-pipeline -- run by hand after changing the model, prompt, or schema to
-confirm latency/accuracy before trusting a change.
+Standalone benchmark and accuracy check for the local LLM intent fallback (llm_intent.py).
+Run by hand after changing the model, prompt, or schema.
 
-Two things this version fixes over the original: it used to call
-warmup() *before* timing anything, so every timed call was a KV-prefix
-hit -- that produced the "~2.5-2.8s steady-state" figure once recorded
-in llm_intent.py's docstring and DECISIONS.md's decision log, and never
-measured what production actually pays on its first real call. This
-version times the COLD first call as its own, clearly separate number,
-and reports prompt/completion token counts (from the API's own "usage"
-field) so a prefill regression can be told apart from a decode-length
-regression. It also used to just print raw JSON for a human to eyeball
--- it now checks each utterance against an expected action and prints a
-pass/fail count.
+Times the COLD first call separately from the warm average (production pays the cold cost once;
+warming up first hides it), reports prompt/completion token counts from the API's "usage" field
+so a prefill regression can be told from a decode-length one, and checks each utterance's
+action name against an expected value.
+
+Decisions: docs/decisions/llm-latency.md
 """
 
 import sys
@@ -31,22 +24,17 @@ from llama_cpp.llama_grammar import LlamaGrammar
 from llm_intent import MODEL_PATH, SCHEMA, _system_prompt
 
 SYSTEM_PROMPT = _system_prompt()
-# ^ Imported straight from llm_intent.py rather than duplicated here --
-# this file drifted out of sync with the live schema/prompt once
-# already (missing the "reply" field entirely) before this. Recomputed
-# per run (not a fixed string) since _system_prompt() bakes in the
-# current date/time now, same as the live path.
+# Imported from llm_intent so the benchmark cannot drift from the live prompt/schema.
+# Recomputed per run: _system_prompt() bakes in the current date/time.
 
-# (utterance, expected_action) -- expected_action is None for anything
-# that should map to a chat reply ("none") or an abstain ("no_match");
-# those are checked by action name only, not by exact reply text (an
-# in-character reply is deliberately non-deterministic in wording).
+# (utterance, expected_action). Chat replies ("none") and abstains ("no_match") are checked by
+# action name only; reply wording is non-deterministic.
 TEST_UTTERANCES = [
-    ("open chrome", "focus_or_launch_app"),  # baseline -- embedding matcher already handles this
+    ("open chrome", "focus_or_launch_app"),  # fast-path baseline
     ("hey can you pull up chrome for me real quick", "focus_or_launch_app"),  # paraphrase
     ("minimize chrome please", "minimize_app"),
     ("can you open discord", "focus_or_launch_app"),
-    ("close vs code", "minimize_app"),  # "close" means minimize per user's own vocabulary
+    ("close vs code", "minimize_app"),  # "close" means minimize
     ("open up visual studio code", "focus_or_launch_app"),
     ("pull up the file explorer", "focus_or_launch_app"),
     ("open settings", "focus_or_launch_app"),
@@ -60,9 +48,7 @@ TEST_UTTERANCES = [
     ("what time is it", "none"),  # should map to none + the actual current time
     ("thank you", "none"),  # should map to none + a short acknowledgement
     ("tell me a joke", "none"),  # should map to none + something in character
-    # --- regression coverage for behavior the prompt shrink dropped an
-    # explicit few-shot example for, but is still supposed to work off
-    # the enum + rules alone ---
+    # --- actions whose few-shot examples were dropped: must work from the enum + rules ---
     ("snap this window to the right", "snap_window"),
     ("maximize discord", "maximize_app"),
     ("skip this track", "media_next_track"),
@@ -71,8 +57,7 @@ TEST_UTTERANCES = [
     ("explorer is acting up, give it a restart", "restart_explorer"),
     ("my taskbar froze, can you reset it", "restart_explorer"),
     ("open notepad", "none"),  # not registered -- must decline, never guess
-    # --- the new abstain path, using the real hallucinated transcripts
-    # from logs/llm_usage_log.jsonl that used to get confidently (mis)dispatched ---
+    # --- abstain path: real hallucinated transcripts that must give no_match, not a dispatch ---
     ("or been grown for me", "no_match"),
     ("hey job is", "no_match"),
     ("follow down", "no_match"),
@@ -88,7 +73,7 @@ def _time_call(llm, grammar, utterance: str):
         ],
         grammar=grammar,
         temperature=0.0,
-        max_tokens=220,  # matches llm_intent.infer() -- enough for a short spoken reply plus JSON scaffolding
+        max_tokens=220,  # matches llm_intent.infer()
     )
     elapsed = time.perf_counter() - t0
     return elapsed, result

@@ -1,44 +1,11 @@
-"""
-The terminal HUD -- the single writer for everything the user sees.
+"""The terminal HUD: the single locked writer for everything the user sees.
 
-Before this module, output was ~40 scattered print() calls across
-main.py and tts.py, on several threads at once. That ruled out anything
-that redraws (a spinner, a live meter, a pinned status band): two
-threads printing into the same line interleave, and there was no way to
-know where the cursor was. Everything user-facing goes through here
-now, behind one lock, so the render thread and the listener thread
-can't step on each other.
-
-Layout -- a DECSTBM scroll region (ESC[{top};{bottom}r) reserves row 1
-and the last three rows, so ordinary printing scrolls only the middle
-band and the reserved rows stay put:
-
-    row 1      solid state-colour band
-    rows 2..H-3    scrolling transcript (the scroll region)
-    row H-2    solid state-colour band
-    row H-1    status line: state, mic meter, uptime, counters
-    row H      solid state-colour band
-
-The chunky colour bands are not decoration. The monitor-sync lights
-behind the display mirror whatever colour is on screen, sampling the
-edge zones -- so a coloured glyph in a sea of near-black moves the room
-barely at all, while full-width top/bottom bands plus the per-line left
-gutter drive every edge zone at once. State colour is eased toward its
-target (~300ms) rather than snapped; stepped colour reads as a glitch,
-eased colour reads as designed. While an utterance is being recorded
-the band's brightness tracks live mic level, so the room breathes with
-whatever is being said to it.
-
-Everything degrades to plain, unstyled print() when stdout isn't a
-terminal -- pythonw.exe under Task Scheduler redirects stdout to
-logs/jarvis.log (see main.py's _redirect_output_if_headless), and a log
-file full of escape sequences helps nobody. In that mode no render
-thread starts at all.
-
-Cost: one thread at 15fps writing a few hundred bytes. The audio
-callbacks only ever hand this module a single float (feed_level) --
-nothing here runs on the callback thread, because blocking there drops
-frames and costs real transcription accuracy.
+A DECSTBM scroll region reserves row 1 and the last three rows (state-colour band, status line
+and two more bands) so ordinary printing scrolls only the middle. The full-width bands feed the
+monitor-sync room lights; state colour eases toward its target. When stdout isn't a TTY it
+degrades to plain print() and starts no render thread. Audio callbacks only call feed_level():
+nothing here may block them.
+Decisions: docs/decisions/hud.md
 """
 
 import os
@@ -49,11 +16,7 @@ import time
 import traceback
 
 # --- state -> colour/label ------------------------------------------
-# Built around the existing "Jarvis HUD" Windows Terminal scheme: the
-# Mark III hot-rod red at rest, arc-reactor cyan the moment it's
-# listening to you, amber while it's thinking, gold on success. The
-# red->cyan snap when the wake word lands is the single most visible
-# moment in the whole system, in the terminal and in the room.
+# Matches the "Jarvis HUD" terminal scheme: red rest, cyan listening, amber thinking, gold success.
 DORMANT = "dormant"
 ARMED = "armed"
 SESSION = "session"
@@ -63,10 +26,8 @@ ACTING = "acting"
 ERROR = "error"
 ASLEEP = "asleep"
 OFFLINE = "offline"
-# Dictation is a real runtime state, not a flavour of SESSION: while it's
-# on, nothing said is matched against an intent at all -- it's typed. It
-# used to share SESSION's cyan, so the one state where "power down" does
-# NOT close the conversation looked exactly like the one where it does.
+# Dictation is its own state, not SESSION: speech is typed, not matched, and "power down" does
+# not close it, so it needs a distinct colour.
 DICTATING = "dictating"
 
 _STATES = {
@@ -77,21 +38,13 @@ _STATES = {
     THINKING: ((255, 160, 40), "THINKING"),
     ACTING: ((255, 190, 90), "ACTING"),
     ERROR: ((255, 42, 31), "PROBLEM"),
-    # A genuinely different hue from ARMED (120, 28, 16), not just a
-    # darker version of the same warm red-orange -- the two used to be
-    # close enough (same ratio of R:G:B, just dimmer) that deep sleep
-    # and armed-but-awake were indistinguishable at a glance and on the
-    # room lights, which is the one thing this whole band design exists
-    # to avoid. A dim blue-violet reads as "powered down" the way a
-    # standby LED does, and can't collapse into "a dim version of red"
-    # regardless of how far the eased colour lerp has settled.
+    # A different hue from ARMED, not a dimmer red: the two must stay distinguishable on the lights.
     ASLEEP: ((14, 10, 34), "LOW POWER"),
     OFFLINE: ((70, 70, 78), "OFF DUTY"),
     DICTATING: ((120, 190, 120), "DICTATING"),
 }
 
-# Foreground accents for scrolling content, independent of the state
-# colour so a reply stays readable whatever the bands are doing.
+# Foreground accents for scrolling content, independent of the state colour.
 _GOLD = (255, 216, 168)
 _CYAN = (0, 217, 255)
 _AMBER = (255, 176, 64)
@@ -107,12 +60,7 @@ _GLYPH = {
     "system": ("◇", _DIM),
     "warn": ("⚠", _RED),
     "dim": ("·", _DIM),
-    # There was no green in this table at all until now -- "Mic signal
-    # is back" (main.py) called line(..., "ok") from the start, but with
-    # no matching key it silently fell back to _GLYPH["system"]'s dim
-    # grey, identical to routine notes like "dropping models to save
-    # memory." Mic recovery is arguably the single most reassuring event
-    # in this system; it should look like one.
+    # Every kind main.py passes needs a key here: an unknown kind silently falls back to "system".
     "ok": ("✓", _GREEN),
 }
 
@@ -149,43 +97,20 @@ class _Hud:
         self._raw_level = 0.0    # written by the audio callbacks, read here
         self._started = time.time()
         self._counters = {}
-        # Steady state is owned by the listener loop (armed / session /
-        # recording / off duty / asleep). Transient overlays -- gold on
-        # success, red on a problem, amber while the LLM is thinking --
-        # ride on top as a flash and expire back to whatever the steady
-        # state has become in the meantime. An earlier version had flash()
-        # snapshot the current state and restore it on a timer, which
-        # quietly clobbered the steady state whenever the loop changed
-        # mode mid-flash (say a reply landing just as a session closed).
+        # Steady state is owned by the listener loop; flashes (gold/red/amber) overlay it and expire
+        # to whatever it has become. Never snapshot-and-restore: that clobbered mid-flash changes.
         self._flash = None  # (state, expiry_or_None) -- None expiry means "until cleared"
         self._pending = None     # (text, spinner_started_at) for the line being rewritten in place
         self._thread = None
         self._stop = threading.Event()
         self._size = (80, 24)
-        # Bound once in init(), after main.py's headless redirect has
-        # already decided what stdout is. Held rather than re-resolved
-        # on every write: once this module has established its stream is
-        # a real terminal, that's the stream it should keep driving,
-        # not whatever happens to be bound to sys.stdout later.
+        # Bound once in init(), after stdout is known to be a real terminal; never re-resolved.
         self._stream = None
-        # Last render-thread failure, surfaced by `jarvis status`. The
-        # loop below has to swallow exceptions -- a drawing bug must
-        # never stop the listener -- but swallowing them silently
-        # means a HUD that quietly freezes with no way to find out
-        # why. Kept so there is something to look at.
+        # Last render failure, surfaced by `jarvis status` (the loop swallows exceptions).
         self.last_render_error = None
-        # Persistent "you are not being heard right now" indicator --
-        # see set_input_blocked's own docstring. None means "listening
-        # normally"; any other value is shown in the status strip
-        # instead of scrolling away as a one-off line the way every one
-        # of these conditions used to (see DECISIONS.md/
-        # KNOWN_LIMITATIONS.md: NO MIC SIGNAL once reached `jarvis
-        # status` only, for 50 minutes, while the band kept showing
-        # ordinary ARMED red).
+        # Persistent "not being heard" reason shown in the status strip; None = listening normally.
         self._input_blocked_reason = None
-        # Persistent "time remaining" indicator -- see
-        # set_timer_countdown's own docstring. None means no timer is
-        # currently running.
+        # Persistent "time remaining" text; None = no timer running.
         self._timer_countdown = None
 
     def _out(self):
@@ -199,17 +124,8 @@ class _Hud:
         if stream is None or not hasattr(stream, "isatty"):
             return
 
-        # Force UTF-8 with replacement before anything is written.
-        #
-        # This is not cosmetic. Python picks the *console codepage* for
-        # stdout on Windows, which for a redirected or non-UTF-8 console
-        # is cp1252 -- and cp1252 cannot encode the box drawing, arrows
-        # or the "greater than or equal" sign in the boot detail lines.
-        # Found by actually booting with stdout piped to a file:
-        # UnicodeEncodeError out of the very first boot step, killing
-        # the process outright before the listener ever started. The
-        # plain-text fallback is just as exposed as the styled path, so
-        # this runs before the isatty check rather than after it.
+        # Force UTF-8 before anything is written: a cp1252 console can't encode the HUD glyphs and
+        # a UnicodeEncodeError killed boot. Runs before the isatty check (the plain path needs it too).
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
@@ -239,9 +155,7 @@ class _Hud:
             self._thread.join(timeout=0.5)
         with self.lock:
             self._finalize_pending()
-            # Drop the scroll region and put the cursor somewhere sane,
-            # otherwise the shell inherits a terminal that only scrolls
-            # its middle rows for the rest of the window's life.
+            # Drop the scroll region, or the shell inherits a terminal that only scrolls its middle rows.
             out = self._out()
             out.write("\x1b[r\x1b[?25h")
             rows = self._size[1]
@@ -252,13 +166,7 @@ class _Hud:
     # --- inputs from the rest of the app ----------------------------
 
     def feed_level(self, rms):
-        """
-        Called from the sounddevice input callbacks. Deliberately the
-        cheapest thing that could work -- one float store, no lock, no
-        allocation, no I/O. All the actual rendering happens on the
-        render thread; anything that blocks an audio callback drops
-        frames, and dropped frames cost transcription accuracy.
-        """
+        """Called from the audio callbacks: one float store, no lock/allocation/I/O (blocking drops frames)."""
         if rms > self._raw_level:
             self._raw_level = rms
         else:
@@ -300,37 +208,18 @@ class _Hud:
             self._counters.update(values)
 
     def set_input_blocked(self, reason):
-        """
-        reason: None (listening normally) or a short string. Deliberately
-        one flat mechanism for both the routine, frequent conditions
-        (Jarvis is speaking, system audio is playing, push-to-talk is
-        held, the mic is deliberately paused) and the rare hard fault
-        (the capture device delivering constant silence) -- callers
-        distinguish severity themselves via *which* reason string and
-        whether they also call begin_flash(ERROR)/end_flash() alongside
-        this (see main.py's input-health check), not via a second
-        parameter here.
+        """reason: None (listening normally) or a short string, shown in the status strip while set.
 
-        Rendered persistently in the status strip for as long as it's
-        set, with the mic meter going flat instead of showing a
-        (meaningless, while blocked) live level -- not a scrolling line
-        that's gone the moment something else prints.
+        One flat mechanism for routine and hard-fault reasons alike; callers signal severity by the
+        reason text and by also calling begin_flash(ERROR). The mic meter goes flat while blocked.
         """
         with self.lock:
             self._input_blocked_reason = reason
 
     def set_timer_countdown(self, text):
-        """
-        text: None (no timer running) or a short "time remaining"
-        string (timers.py's own slots.format_duration output).
+        """text: None (no timer running) or a short "time remaining" string, pushed by timers.py.
 
-        A push, not something the render loop pulls -- timers.py has its
-        own once-a-second tick already (to check for a due timer), and
-        pushing the freshly-computed remaining time from there each tick
-        keeps hud.py a leaf module with no knowledge of timers.py's
-        existence, the same relationship it already has with every
-        other business-logic module (set_state/set_counters/
-        set_input_blocked are all pushes for the identical reason).
+        Pushed, not pulled, so hud.py stays a leaf module with no knowledge of timers.py.
         """
         with self.lock:
             self._timer_countdown = text
@@ -349,17 +238,8 @@ class _Hud:
             self._raw(f"{self._gutter()}{_fg(colour)}{glyph}{_RESET} {_fg(_WHITE)}{text}{_RESET}\n")
 
     def utterance(self, text):
-        """
-        What was heard, printed the instant transcription finishes and
-        before any matching or dispatch -- resolving can take seconds
-        (the LLM fallback especially) and without an immediate echo
-        that reads as having gone unresponsive.
-
-        The old output printed the transcript again alongside the
-        resolution, which was the single strongest "this is a log file"
-        tell. Now a status line opens underneath it and is rewritten in
-        place as the resolution lands, so each utterance occupies one
-        block that evolves rather than three lines that repeat.
+        """What was heard, printed as soon as transcription finishes (before resolving, which can take
+        seconds). pending()/resolve() then rewrite one status line under it in place.
         """
         glyph, colour = _GLYPH["user"]
         stamp = time.strftime("%H:%M:%S")
@@ -424,12 +304,7 @@ class _Hud:
     # --- rendering internals ----------------------------------------
 
     def _gutter(self):
-        """
-        Two columns of state colour down the left edge of every content
-        line. Cheap vertical colour for the left-hand light zone, and
-        it doubles as a history track: a line keeps the colour of the
-        state it was printed in.
-        """
+        """Two columns of state colour on every content line (left light zone, and a history track)."""
         return f"{_bg(tuple(int(c) for c in self._colour))}  {_RESET} "
 
     def _raw(self, text):
@@ -438,22 +313,8 @@ class _Hud:
             out.write(text)
             out.flush()
         except Exception:
-            # A single console write can transiently fail on Windows
-            # (confirmed live: OSError "[WinError 1] Incorrect function"
-            # out of a plain out.write() call, via session.jsonl's
-            # threading.excepthook record) -- and unlike every other HUD
-            # entry point, this one is also reached directly from
-            # arbitrary caller threads, not just the already-guarded
-            # render loop below. Left unguarded, that OSError propagated
-            # straight out of main.py's on_press (a bare hud.line() call,
-            # no try/except of its own) and into `keyboard`'s single
-            # shared hook-processing thread, killing it outright --
-            # push-to-talk dead for the rest of the process's life, with
-            # nothing to show for it but the crash record itself. Same
-            # "must never take an unrelated thread down" reasoning as
-            # every audio callback in this codebase; worst case here is
-            # one dropped display line, recorded the same way
-            # _render_loop already records its own failures.
+            # Must never raise: callers include main's on_press on `keyboard`'s shared hook thread,
+            # and an escaping OSError (WinError 1) killed it, leaving push-to-talk dead.
             self.last_render_error = traceback.format_exc()
 
     def _finalize_pending(self, newline=True):
@@ -463,12 +324,7 @@ class _Hud:
                 self._raw("\n")
 
     def _paint_pending(self):
-        """
-        Rewrites the current line without scrolling -- carriage return,
-        erase-line, redraw. The cursor stays on that line the whole
-        time, so the spinner can tick at 15fps without touching the
-        scrollback at all.
-        """
+        """Rewrites the current line without scrolling (CR, erase-line, redraw), so the spinner ticks."""
         if self._pending is None:
             return
         text, spin_since = self._pending
@@ -479,12 +335,7 @@ class _Hud:
         else:
             frame = "◍"
             suffix = ""
-        # Truncated to fit on one row. This is the only line that gets
-        # rewritten in place rather than terminated with a newline, so
-        # if it ever wrapped, the \r\x1b[2K above would clear just the
-        # last visual row and leave the rest of it stranded on screen.
-        # Nothing currently sent here is anywhere near that long, but
-        # the failure mode is invisible until it isn't.
+        # Truncate to one row: a wrapped line would leave stranded rows when erased in place.
         room = max(8, self._size[0] - 16 - len(suffix))
         text = text if len(text) <= room else text[: room - 1] + "…"
         self._raw(
@@ -496,8 +347,7 @@ class _Hud:
         cols, rows = self._size
         top = _TOP_ROWS + 1
         bottom = max(top, rows - _BOTTOM_ROWS)
-        # Clear, set the region, then park the cursor at its bottom so
-        # the first content line scrolls up from the right place.
+        # Clear, set the region, park the cursor at its bottom.
         self._raw(f"\x1b[2J\x1b[{top};{bottom}r\x1b[{bottom};1H")
 
     def _render_loop(self):
@@ -505,8 +355,7 @@ class _Hud:
         while not self._stop.is_set():
             try:
                 ticks += 1
-                # Terminal size is a syscall -- once a second is plenty
-                # to catch a resize, and 15 times a second is waste.
+                # Terminal size is a syscall: poll once a second.
                 if ticks % int(_FPS) == 0:
                     size = shutil.get_terminal_size((80, 24))
                     if tuple(size) != tuple(self._size):
@@ -519,8 +368,7 @@ class _Hud:
                     if self._pending is not None and self._pending[1] is not None:
                         self._paint_pending()
             except Exception:
-                # A render failure must never take down the process or
-                # stop the listener -- worst case the HUD goes static.
+                # A render failure must never stop the listener; worst case the HUD goes static.
                 self.last_render_error = traceback.format_exc()
             self._stop.wait(1.0 / _FPS)
 
@@ -532,11 +380,7 @@ class _Hud:
         self._raw_level *= 0.82
 
     def _band_colour(self):
-        """
-        While recording, band brightness tracks live mic level -- this
-        is what makes the room breathe with your voice. Every other
-        state sits at a steady brightness.
-        """
+        """While recording, band brightness tracks live mic level; other states are steady."""
         base = [int(c) for c in self._colour]
         if self._effective_state() == RECORDING:
             scale = 0.45 + 0.55 * self._level
@@ -545,12 +389,8 @@ class _Hud:
 
     def _meter(self):
         if self._input_blocked_reason is not None:
-            # A live level is meaningless while input is being ignored
-            # -- showing one anyway (even an honestly-quiet one) reads
-            # as "still listening", which is exactly the wrong
-            # impression during the one stretch this indicator exists
-            # to correct. A flat row of mid-dots is visually distinct
-            # from both a live meter and an all-empty (silent-room) one.
+            # No live level while input is ignored (it would read as "still listening"); flat
+            # mid-dots differ from both a live meter and an empty one.
             return "·" * _METER_CELLS
         filled = self._level * _METER_CELLS
         out = []
@@ -574,31 +414,14 @@ class _Hud:
     def _draw_bands(self):
         cols, rows = self._size
         colour = self._band_colour()
-        # Text on the band needs to stay readable against both the near
-        # -black standby ember and the bright cyan of active listening.
+        # Ink must stay readable on both the near-black standby band and the bright cyan.
         luma = 0.299 * colour[0] + 0.587 * colour[1] + 0.114 * colour[2]
         ink = (10, 4, 3) if luma > 140 else _GOLD
         band = f"{_bg(colour)}{' ' * cols}{_RESET}"
         status = f"{_bg(colour)}{_fg(ink)}{self._status_text(cols)}{_RESET}"
-        # Autowrap (DECAWM) is turned OFF for the duration of this paint
-        # and back on afterwards. The bands are exactly `cols` wide, so
-        # the last one fills the bottom-right cell of the screen -- and
-        # with autowrap on, writing that cell scrolls the display by a
-        # line.
-        #
-        # That was corrupting the whole HUD, and in a way that took a
-        # while to read: DECSC saves the cursor, the band paint scrolls
-        # the screen underneath it, and DECRC then restores to a row
-        # that has since moved. The next _paint_pending() erases and
-        # redraws the spinner on the *wrong* line. At 15fps the display
-        # walks steadily down the screen, stranding copies of the status
-        # band in the scrollback with runs of blank lines between them.
-        # Only ever visible while the spinner was running, because every
-        # other write ends in a newline and self-corrects.
-        #
-        # DECSC/DECRC around the whole thing: the cursor has to leave
-        # the scroll region to paint the reserved rows and must land
-        # back exactly where the content stream left it.
+        # Autowrap (DECAWM) is off for this paint: the last band fills the bottom-right cell and
+        # would scroll the display, desyncing DECSC/DECRC. DECSC/DECRC wrap the paint so the
+        # cursor returns exactly where the content stream left it.
         self._raw(
             f"\x1b7\x1b[?25l\x1b[?7l"
             f"\x1b[1;1H{band}"
@@ -625,13 +448,7 @@ class _Hud:
             )
 
     def boot_step(self, label, detail=""):
-        """
-        Context manager around a startup stage: prints the label, fills
-        a progress bar as the stage actually completes, and reports the
-        real elapsed time. Pure theatre over latency that was being
-        spent anyway -- the old boot printed flat lines and then stalled
-        silently for three seconds loading Whisper.
-        """
+        """Context manager around a startup stage: prints the label, then a bar and the real elapsed time."""
         return _BootStep(self, label, detail)
 
 
@@ -671,12 +488,7 @@ class _BootStep:
 
 
 def _enable_vt():
-    """
-    Windows Terminal has VT processing on by default, but a plain
-    conhost window inherited from a .cmd launcher may not -- turn it on
-    explicitly rather than assuming, and report failure so the HUD can
-    fall back to plain text instead of spraying escape codes.
-    """
+    """Turns on VT processing (a plain conhost may lack it); False makes the HUD fall back to plain text."""
     if os.name != "nt":
         return True
     try:
@@ -728,18 +540,10 @@ def is_debug():
 
 
 def confidence_bar(score, cells=10):
-    """
-    A number between 0 and 1 is something you parse; a bar is something
-    you glance at. Gold at high confidence, amber in the middle, red
-    where the match is a guess -- so a suspect resolution is visible
-    without reading the digits.
-    """
+    """A glanceable bar for a 0-1 score: gold >= 0.85, amber >= 0.60, red below."""
     filled = int(round(max(0.0, min(1.0, score)) * cells))
     bar = "▰" * filled + "▱" * (cells - filled)
-    # Unstyled when the HUD is disabled. This function returns a string
-    # that gets embedded in a line by its caller, so without this check
-    # it smuggles escape sequences straight past the plain-text
-    # fallback and into logs/jarvis.log under pythonw.exe.
+    # Plain when the HUD is disabled: callers embed this string, so escapes would leak into logs.
     if not _hud.enabled:
         return bar
     colour = _GOLD if score >= 0.85 else (_AMBER if score >= 0.60 else _RED)
@@ -747,11 +551,7 @@ def confidence_bar(score, cells=10):
 
 
 if __name__ == "__main__":
-    # Live preview, so the display can be looked at (and the room
-    # lights behind it judged) without booting the whole stack:
-    #     .venv\Scripts\python.exe hud.py
-    # Cycles every state with a synthetic mic level so the recording
-    # band's brightness modulation is visible.
+    # Live preview without booting the stack: .venv\Scripts\python.exe hud.py
     import math
     import random
 

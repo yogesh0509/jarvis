@@ -1,50 +1,26 @@
 """
-Measurement spike: does echo cancellation actually let "hey jarvis"
-through over system audio on *this* machine, on *this* output -- and
-which way of getting it works best?
+Measurement spike: does echo cancellation let "hey jarvis" through over system audio on THIS
+output, and which capture pipeline works best? Kept as the record of what was learned.
 
-Run by hand, once per output device you play media on (switch the
-Windows default output between runs -- the script measures whatever
-the default is right now), ideally at your normal listening volume and
-again louder. Same "kept in the repo as the record of what was learned"
-convention as _spike_kv_cache.py. Results print as a table and are also
-appended to logs/aec_spike.jsonl, so runs on different outputs can be
-compared afterwards.
+Run once per output device (it measures the current Windows default output), at normal volume
+and louder. Pause Jarvis first (`jarvis pause`): the stimulus says "hey jarvis". Results print as
+a table and append to logs/aec_spike.jsonl.
 
     .venv\\Scripts\\python.exe tools\\_spike_aec.py           # echo only
     .venv\\Scripts\\python.exe tools\\_spike_aec.py --talk    # you talk over it
     .venv\\Scripts\\python.exe tools\\_spike_aec.py --clip song.wav
 
-Four capture pipelines record the same take, concurrently:
+Four pipelines record the same take concurrently: raw (MME default input, no processing);
+raw+aec3 (echo_canceller.Canceller fed by loopback.py, as main.py runs it); wasapi-speech and
+wasapi-comms (the mic driver's own processing modes, via the WASAPI stream category).
 
-  raw          today's path before echo cancellation: MME default
-               input, 16kHz mono, no processing of ours
-  raw+aec3     the same stream through echo_canceller.Canceller, fed by
-               loopback.py -- what main.py now runs
-  wasapi-speech / wasapi-comms
-               the mic driver's own processing modes (this machine's
-               Intel SST array advertises SPEECH and COMMUNICATIONS,
-               via the Waves APO / Intel Voca effect pack), requested
-               through the WASAPI stream category -- built-in AEC that
-               would need no dependency at all, if it covers the output
+Echo only (default): plays a stimulus (Piper saying wake words, or --clip). A pipeline passes if
+there is no VAD onset at main's threshold, the wake score stays under WAKE_NEAR_MISS_FLOOR, and
+the transcript is not a command. Double talk (--talk): the stimulus loops and you say "hey
+jarvis, pause the music" when prompted; passes if the wake score clears WAKE_THRESHOLD and your
+words are transcribed. Also reported: loopback-to-mic delay (GCC-PHAT) and cost per 80ms block.
 
-Echo only (default): plays a stimulus (Piper saying wake-word-laden
-commands, or --clip) and nobody speaks. A pipeline passes on this output
-if the playback would NOT have started a session (no VAD onset at main's
-threshold), the wake score stays under main.WAKE_NEAR_MISS_FLOOR, and the
-transcript is not a command.
-
-Double talk (--talk): the stimulus loops and you say "hey jarvis, pause
-the music" when prompted. A pipeline passes if the wake score clears
-main.WAKE_THRESHOLD and the transcript has your words in it.
-
-Also reported: the bulk delay between the loopback reference and its
-echo in the mic (GCC-PHAT -- Bluetooth adds latency after the loopback
-tap, and AEC3's own delay search only reaches about half a second), and
-what the canceller costs per 80ms block.
-
-Jarvis can stay running, but pause it first (`jarvis pause`) -- the
-stimulus says "hey jarvis".
+Decisions: docs/decisions/system-output-aec.md
 """
 
 import sys
@@ -83,7 +59,7 @@ STIMULUS_TEXT = (
 
 
 class _RecordingAligner(echo_canceller.DelayAligner):
-    """The production aligner, plus a copy of exactly what AEC3 was fed -- mic and held-back reference, frame for frame."""
+    """The production aligner, recording exactly what AEC3 was fed (mic and held-back reference)."""
 
     def __init__(self):
         super().__init__()
@@ -159,8 +135,7 @@ def _open_streams(canceller, takes):
     for take, category in ((speech, sd._lib.eAudioCategorySpeech), (comms, sd._lib.eAudioCategoryCommunications)):
         try:
             settings = sd.WasapiSettings(auto_convert=True)
-            # sounddevice doesn't expose the stream category; PortAudio's
-            # PaWasapiStreamInfo has it, and the struct is right there.
+            # sounddevice does not expose the stream category; set it on PortAudio's PaWasapiStreamInfo.
             settings._streaminfo.streamCategory = category
 
             def callback(indata, frames, time_info, status, take=take):
@@ -293,8 +268,7 @@ def main():
         sd.wait()
         end = time.monotonic()
         time.sleep(TAIL_SECONDS)
-        # Read while the reference is still flowing -- once loopback
-        # stops, coverage() rightly reports "unhealthy".
+        # Read while the reference still flows: coverage() reports "unhealthy" once loopback stops.
         coverage = canceller.coverage()
         stats = canceller.stats()
     finally:
@@ -308,10 +282,8 @@ def main():
     print("analysing...\n")
     results = [_analyse(take, start, end + TAIL_SECONDS, whisper) for take in takes]
 
-    # What AEC3 was actually handed, frame for frame -- the residual
-    # delay it had to find on its own after the aligner's hold-back.
-    # (The whole take, not just the playback window: the aligner may
-    # have moved partway, and either way the echo is what dominates.)
+    # What AEC3 was actually handed, over the whole take (the aligner may move partway):
+    # the residual delay it had to find after the hold-back.
     residual_ms, delay_strength = echo_canceller.gcc_phat_lag_ms(
         np.concatenate(aligner.mic_frames), np.concatenate(aligner.reference_frames)
     ) if aligner.mic_frames else (float("nan"), 0.0)

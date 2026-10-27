@@ -1,17 +1,8 @@
-"""
-Tests for the HUD.
+"""HUD tests.
 
-The thing actually worth testing here isn't what the output looks like
--- it's that the render path runs at all when enabled. Every drawing
-method writes escape sequences to sys.stdout on a background thread, so
-a mistake in one of them (a bad format string, a wrong tuple shape)
-would otherwise surface only as a garbled live terminal, which no test
-run would ever catch. These force the module into its enabled state
-against a StringIO and assert the paths execute and emit sane bytes.
-
-The disabled path matters just as much and is easier to get wrong
-silently: under pythonw.exe stdout is a log file, and escape sequences
-written there are pure noise. Those tests assert nothing ANSI escapes.
+Render paths run on a background thread and write escape sequences, so a bad format
+string would only show as a garbled terminal. Force the enabled state against a StringIO
+and assert they execute. Disabled mode (pythonw.exe: stdout is a log file) must emit no ANSI.
 """
 
 import io
@@ -25,21 +16,13 @@ import pytest
 import hud
 
 
-# Note: these bind hud's own _stream rather than patching sys.stdout.
-# pytest re-installs its global capture between fixture setup and the
-# test call, so a monkeypatched sys.stdout is silently replaced before
-# the test body ever runs -- the writes land in pytest's capture buffer
-# and every assertion here sees an empty string.
+# Bind hud's own _stream, not sys.stdout: pytest re-installs capture between fixture setup
+# and the test call, so a patched sys.stdout is silently replaced.
 
 
 @pytest.fixture(autouse=True)
 def _reset_hud_state():
-    """
-    hud is a module-level singleton, so flash/state/level leak between
-    tests unless they're reset. Caught for real: a five-second flash set
-    by one test was still the effective state inside the next one, which
-    then quietly asserted against the wrong colour.
-    """
+    """hud is a module-level singleton; reset flash/state/level so tests do not leak."""
     yield
     hud._hud._flash = None
     hud._hud._pending = None
@@ -86,14 +69,9 @@ def test_every_content_method_renders_without_error(captured):
 
 
 def test_raw_write_failure_is_swallowed_not_propagated(captured, monkeypatch):
-    """
-    Confirmed live via session.jsonl's threading.excepthook record: a
-    plain out.write() call raised OSError("[WinError 1] Incorrect
-    function"), and with _raw unguarded that propagated straight out of
-    main.py's on_press (a bare hud.line() call, no try/except of its
-    own) into `keyboard`'s single shared hook-processing thread, killing
-    it outright -- push-to-talk dead for the rest of the process's life.
-    hud.line() must never raise, whatever the underlying stream does.
+    """hud.line() must never raise.
+
+    An OSError from write() escaping into on_press killed keyboard's shared hook thread.
     """
 
     class _ExplodingStream:
@@ -110,13 +88,7 @@ def test_raw_write_failure_is_swallowed_not_propagated(captured, monkeypatch):
 
 
 def test_pending_is_rewritten_in_place_not_appended(captured):
-    """
-    The whole point of the in-place status line: the transcript is
-    echoed once, and the line under it is erased and redrawn as the
-    resolution lands. A carriage return plus erase-line is what makes
-    that not scroll -- if either goes missing the display starts
-    accumulating duplicate half-finished lines again.
-    """
+    """The transcript echoes once; carriage return + erase-line redraws the status line."""
     hud.utterance("run ls command")
     hud.pending("consulting local model", spinner=True)
     hud.resolve("count_app_windows")
@@ -146,11 +118,7 @@ def test_flash_expires_back_to_the_steady_state():
 
 
 def test_flash_does_not_clobber_a_steady_state_set_while_it_is_up():
-    """
-    The regression that motivated splitting steady state from flash: a
-    reply landing just as the session closed used to restore the state
-    captured *before* the reply, silently reverting the close.
-    """
+    """A reply landing as the session closed must not revert the close."""
     hud._hud.state = hud.SESSION
     hud.begin_flash(hud.THINKING)
     hud.set_state(hud.ARMED)
@@ -167,14 +135,7 @@ def test_end_flash_leaves_a_timed_flash_alone():
 
 
 def test_reply_with_ok_false_flashes_error_state(captured):
-    """
-    Regression test for a real gap: hud.reply()'s ok parameter existed
-    all along, but was called with ok=False from exactly nowhere in the
-    running application (every action returned a bare string, so
-    success and failure were indistinguishable) -- hud.ERROR was
-    reachable in code but never actually reached. actions.Outcome fixes
-    the caller side; this pins the hud.py side of the same fix.
-    """
+    """Pins hud.py's half of the Outcome fix: ok=False must flash ERROR."""
     hud._hud.state = hud.ARMED
     hud.reply("That didn't take, sir.", ok=False)
     assert hud._hud._effective_state() == hud.ERROR
@@ -187,14 +148,7 @@ def test_reply_with_ok_true_does_not_flash_error_state(captured):
 
 
 def test_main_only_references_glyph_kinds_that_exist():
-    """
-    A `kind` string with no matching _GLYPH entry doesn't raise -- line()
-    falls back to _GLYPH["system"]'s dim grey silently (same "missing
-    key degrades to something else silent" shape as phrases.pick()).
-    Caught for real: main.py called line(..., "ok") from the start, with
-    no "ok" key in _GLYPH at all, so mic-signal-recovery looked exactly
-    like a routine dim system note.
-    """
+    """A hud.line kind with no _GLYPH entry silently degrades to dim grey; scan main.py for them."""
     import main
 
     source = open(main.__file__, encoding="utf-8").read()
@@ -220,21 +174,14 @@ def test_meter_is_empty_when_silent_and_fills_when_loud():
 
 
 def test_meter_goes_flat_when_input_is_blocked():
-    """
-    A live level is meaningless while input is being ignored -- showing
-    one anyway (even an honest, quiet one) reads as "still listening",
-    exactly the wrong impression during the stretch this exists to
-    correct.
-    """
+    """No live level while input is blocked: a quiet meter would read as still listening."""
     hud._hud._level = 1.0  # loud, would otherwise show a full meter
     hud.set_input_blocked("speaking")
     try:
         meter = hud._hud._meter()
         assert "█" not in meter
         assert "▁" not in meter
-        # Distinct from an all-empty (genuinely-silent-room) meter --
-        # someone glancing at the room lights should be able to tell
-        # "blocked" apart from "just quiet right now".
+        # Distinct from an all-empty meter, so "blocked" differs from "just quiet".
         assert meter.strip() != ""
     finally:
         hud.set_input_blocked(None)
@@ -250,11 +197,7 @@ def test_status_text_shows_the_blocked_reason_and_clears_it():
 
 
 def test_status_text_is_identical_whether_reason_was_ever_set_or_not():
-    """
-    set_input_blocked(None) must leave no trace -- not just "the old
-    reason string is gone" (covered above) but byte-for-byte the same
-    text a session that was never blocked at all would produce.
-    """
+    """Clearing the reason leaves no trace: byte-identical to a never-blocked status."""
     hud.set_input_blocked(None)
     never_blocked = hud._hud._status_text(120)
     hud.set_input_blocked("speaking")
@@ -298,18 +241,11 @@ def test_recording_band_brightness_tracks_level():
 
 
 def test_asleep_and_armed_are_different_hues_not_just_brightness():
-    """
-    They used to be the same warm red-orange at two brightnesses (26,8,5
-    vs 120,28,16 -- both red-dominant in roughly the same ratio), so
-    deep sleep and armed-but-awake were indistinguishable at a glance and
-    on the room lights -- the one thing this band design exists for.
-    """
+    """ASLEEP and ARMED must differ in hue, not just brightness, to be distinct on room lights."""
     asleep = hud._STATES[hud.ASLEEP][0]
     armed = hud._STATES[hud.ARMED][0]
     assert asleep != armed
-    # ARMED is warm (red the dominant channel); ASLEEP must not share
-    # that shape merely dimmed -- confirmed by channel dominance, which
-    # brightness alone can't fake.
+    # ARMED is red-dominant; ASLEEP must not be merely a dimmer version of it.
     assert armed[0] == max(armed)
     assert asleep[0] != max(asleep)
 
@@ -317,9 +253,7 @@ def test_asleep_and_armed_are_different_hues_not_just_brightness():
 def test_disabled_hud_emits_no_escape_sequences(disabled):
     hud.banner()
     hud.utterance("open chrome")
-    # confidence_bar returns a string its caller embeds in a line, so it
-    # has to respect the disabled mode too -- it was smuggling colour
-    # past the plain-text fallback and into logs/jarvis.log.
+    # confidence_bar is embedded in a line, so it must respect disabled mode too.
     hud.resolve(f"focus_or_launch_app  {hud.confidence_bar(0.95)}")
     hud.reply("Done.")
     hud.line("something", "system")
@@ -361,15 +295,10 @@ def test_init_declines_when_stdout_is_not_a_terminal(monkeypatch):
 
 
 def test_render_loop_survives_a_burst_of_real_work(monkeypatch):
-    """
-    Runs the actual render thread for a moment against a buffer while
-    states, levels and terminal sizes all change underneath it.
+    """Run the real render thread while states, levels and sizes change.
 
-    _render_loop has to swallow its own exceptions -- a drawing bug must
-    never stop the listener -- which means a broken format string in
-    _draw_bands or _status_text would otherwise produce a silently
-    frozen HUD and a green test suite. last_render_error exists so that
-    failure has somewhere to show up, and this asserts it stays empty.
+    _render_loop swallows its own exceptions, so a broken format string would freeze the HUD
+    silently; last_render_error must stay empty.
     """
     buffer = io.StringIO()
     monkeypatch.setattr(hud._hud, "_stream", buffer)
@@ -397,21 +326,12 @@ def test_render_loop_survives_a_burst_of_real_work(monkeypatch):
 
 
 def test_bands_disable_autowrap_while_painting(captured):
-    """
-    The bands are exactly `cols` wide, so the last one fills the
-    bottom-right cell -- and with autowrap on, writing that cell scrolls
-    the display. DECSC then restores the cursor to a row that has moved,
-    and the spinner's next in-place redraw lands on the wrong line. At
-    15fps the whole HUD walks down the screen, stranding copies of the
-    status band in the scrollback.
-    """
+    """The last band fills the bottom-right cell; with autowrap on, painting scrolls the display."""
     hud._hud._draw_bands()
     out = captured.getvalue()
     assert "\x1b[?7l" in out, "autowrap must be disabled before painting the bands"
     assert "\x1b[?7h" in out, "autowrap must be restored afterwards"
-    # Order matters: save cursor, disable wrap, paint, re-enable wrap,
-    # restore cursor. Restoring before re-enabling would leave the
-    # content stream running with wrap off.
+    # Order: save cursor, wrap off, paint, wrap on, restore cursor.
     assert (
         out.index("\x1b7")
         < out.index("\x1b[?7l")
@@ -422,11 +342,7 @@ def test_bands_disable_autowrap_while_painting(captured):
 
 
 def test_pending_line_is_truncated_to_one_row(captured):
-    """
-    The pending line is the only one rewritten in place rather than
-    ended with a newline, so a wrap would leave half of it stranded --
-    \r + erase-line only clears the last visual row.
-    """
+    """The pending line is rewritten in place, so a wrap would strand half of it."""
     hud._hud._size = (60, 30)
     hud.pending("x" * 500, spinner=True)
     painted = captured.getvalue().rsplit("\r\x1b[2K", 1)[-1]

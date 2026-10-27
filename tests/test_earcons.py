@@ -1,19 +1,7 @@
 """
-Tests for the synthesized audio cues.
-
-Two things are worth asserting and neither is about how they sound.
-
-First, the waveforms have to be valid: anything outside [-1, 1], any
-NaN, or a non-float32 dtype either clips audibly or is rejected outright
-by the output stream, and both would surface as "the cues just don't
-work" with nothing in the logs.
-
-Second, and more important, every cue has to go through tts's speaking
-accounting. The session listener is always-on and mutes itself only for
-tracked speech -- a cue played straight to the device would be heard
-back through the microphone as input, which is exactly the failure mode
-the README documents for spoken replies (runaway desktop switches from
-Jarvis acting on its own voice).
+Tests for the synthesized audio cues, none about how they sound.
+Waveforms must be valid (within [-1, 1], no NaN, float32). Every cue must go through
+tts's speaking accounting: untracked playback is heard back through the mic.
 """
 
 import numpy as np
@@ -35,32 +23,20 @@ def test_every_cue_is_a_valid_playable_waveform(name):
 
 @pytest.mark.parametrize("name", sorted(earcons._LIBRARY))
 def test_every_cue_is_short_enough_to_be_a_cue(name):
-    """
-    These sit in front of spoken replies and in the wake path, where
-    latency is the entire point. Anything approaching a second stops
-    being an acknowledgement and starts being a delay.
-    """
+    """Cues sit in the wake path where latency is the point; near a second is a delay."""
     assert len(earcons._LIBRARY[name]) / earcons.RATE < 0.7
 
 
 @pytest.mark.parametrize("name", sorted(earcons._LIBRARY))
 def test_every_cue_starts_and_ends_near_silence(name):
-    """
-    The envelope isn't cosmetic -- a waveform that starts or ends at a
-    nonzero sample clicks, and on a 60ms tone the click is most of what
-    you hear.
-    """
+    """The envelope isn't cosmetic: a nonzero first/last sample clicks, audibly so on a short tone."""
     samples = earcons._LIBRARY[name]
     assert abs(float(samples[0])) < 0.01
     assert abs(float(samples[-1])) < 0.01
 
 
 def test_cue_matches_the_voice_sample_rate():
-    """
-    Off by one here and every cue tears down and re-opens the shared
-    output stream, reintroducing the cold-open glitch tts.py went to
-    some trouble to eliminate.
-    """
+    """A rate mismatch makes every cue reopen the shared output stream (cold-open glitch)."""
     assert earcons.RATE == 22050
 
 
@@ -82,11 +58,7 @@ def test_play_mutes_the_listener_for_the_duration(monkeypatch):
 
 
 def test_play_samples_always_releases_the_speaking_count(monkeypatch):
-    """
-    A cue that failed to play used to be able to leave the count
-    incremented, which mutes the listener permanently -- the microphone
-    appears to stop working entirely, with nothing logged.
-    """
+    """A cue that fails to play must still release its count, or the listener stays muted."""
     def exploding_write(*args, **kwargs):
         raise RuntimeError("device gone")
 
@@ -104,11 +76,7 @@ def test_unknown_cue_is_a_no_op(monkeypatch):
 
 
 def test_no_effect_is_acoustically_distinct_from_decline_and_error():
-    """
-    actions.Outcome's three statuses need three genuinely different
-    sounds -- "no_effect" (nothing to do) must not be confusable with
-    "decline" (refused on purpose) or "error" (something broke).
-    """
+    """Outcome's three statuses need distinct sounds: no_effect must not be confusable with decline or error."""
     no_effect = earcons._LIBRARY["no_effect"]
     decline = earcons._LIBRARY["decline"]
     error = earcons._LIBRARY["error"]

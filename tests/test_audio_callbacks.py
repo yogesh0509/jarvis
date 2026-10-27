@@ -1,19 +1,22 @@
 """
 Regression tests for the two sounddevice input callbacks.
 
-sounddevice registers its callback with `error=_lib.paAbort`, so any
-exception escaping a callback returns paAbort to PortAudio, which
-**permanently stops the stream** -- no further callbacks, ever. In
-practice that looked like "hey jarvis" simply doing nothing forever,
-with nothing logged, until the input watchdog eventually reopened the
-stream. So neither callback may *ever* let an exception escape,
-whatever goes wrong inside it.
+An exception escaping a callback returns paAbort and permanently stops the stream
+(docs/decisions/audio-reliability.md), so neither callback may ever let one escape.
 """
+
+import inspect
 
 import numpy as np
 import pytest
+import sounddevice
 
 import main
+
+
+def test_sounddevice_still_aborts_the_stream_on_a_callback_exception():
+    # The premise of the "callbacks never raise" rule; if it changes, revisit it.
+    assert "error=_lib.paAbort" in inspect.getsource(sounddevice)
 
 
 class _FakeWhisper:
@@ -49,14 +52,9 @@ class _FakeVad:
 
 def _callbacks_from_a_live_main(monkeypatch):
     """
-    Run the real main() far enough to capture the real callbacks, then
-    bail out.
-
-    Everything heavy is faked and sd.InputStream is replaced with a
-    recorder, so no model loads and no audio device is touched. The
-    sentinel raised from the second stream open stops main() once both
-    callbacks exist. Faked rather than skipped deliberately -- a skipped
-    test asserts nothing about the property this file exists to protect.
+    Run the real main() far enough to capture both callbacks, then bail.
+    Everything heavy is faked and a sentinel raised from the second stream open
+    stops main(); faked, not skipped, so the guarded property is really asserted.
     """
     captured = {}
 
@@ -78,25 +76,16 @@ def _callbacks_from_a_live_main(monkeypatch):
     monkeypatch.setattr(main.hud, "init", lambda: None)
     monkeypatch.setattr(main, "speak", lambda *a, **k: None)
     monkeypatch.setattr(main.earcons, "play", lambda *a, **k: None)
-    # Without this, boot calls the real morning_briefing(), which
-    # enumerates real windows via win32gui/virtual_desktop's real COM
-    # manager -- exactly the "real audio device/model/window manager"
-    # class of dependency this module's own docstring says a test here
-    # must never touch (see test_state_machine.py's `live` fixture,
-    # which needed the identical fix for the identical reason).
+    # Else boot calls the real morning_briefing(), which enumerates real windows over COM.
     monkeypatch.setattr(main, "morning_briefing", lambda: "")
     monkeypatch.setattr(main, "WhisperModel", lambda *a, **k: _FakeWhisper())
     monkeypatch.setattr(main, "IntentMatcher", _FakeMatcher)
     monkeypatch.setattr(main, "WakeWordModel", lambda **k: _FakeWakeWord())
     monkeypatch.setattr(main, "SileroVAD", _FakeVad)
-    # Boot starts this before either InputStream call above -- without
-    # this it's a real COM polling thread against whatever render
-    # device this machine has, not the fake one this module promises.
+    # Boot starts this before either InputStream call; unstubbed it is a real COM polling thread.
     monkeypatch.setattr(main.output_monitor, "start", lambda: None)
     monkeypatch.setattr(main.output_monitor, "is_output_playing", lambda: False)
-    # Same again for echo cancellation: the real start() loads livekit's
-    # native library and opens a WASAPI loopback stream on a COM thread.
-    # Left unstarted, every echo_canceller entry point is a no-op.
+    # Real start() loads livekit and opens a WASAPI loopback; unstarted, echo_canceller is a no-op.
     monkeypatch.setattr(main.echo_canceller, "start", lambda: None)
     with pytest.raises(_StopHere):
         main.main()
@@ -107,16 +96,9 @@ def _callbacks_from_a_live_main(monkeypatch):
 @pytest.mark.parametrize("index", [0, 1])
 def test_a_callback_that_blows_up_internally_does_not_raise(monkeypatch, index):
     """
-    The property that actually matters. Whatever fails inside -- a HUD
-    bug, a full queue, a bad frame -- the exception must not reach
-    PortAudio, because PortAudio's answer to an exception is to kill the
-    stream for the rest of the process's life.
-
-    The failure is injected into hud.note with a truthy `status`, which
-    is the one line *both* callbacks run unconditionally. An earlier
-    version broke hud.feed_level instead and so passed vacuously for the
-    push-to-talk callback, which only reaches feed_level while the key
-    is actually held.
+    Whatever fails inside either callback must not reach PortAudio.
+    Injected at hud.note with a truthy `status`, the one line both callbacks always
+    run; feed_level would pass vacuously for push-to-talk (reached only while held).
     """
     callbacks = _callbacks_from_a_live_main(monkeypatch)
     callback = callbacks[index]
@@ -148,10 +130,8 @@ def _main_audio_q(callback):
 
 
 def test_a_failing_echo_canceller_still_queues_the_raw_frame(monkeypatch):
-    # echo_canceller.process() never raises by contract. If it ever did,
-    # the main callback must neither let it reach PortAudio nor lose the
-    # frame with it -- raw audio is exactly what the listener got before
-    # echo cancellation existed.
+    # echo_canceller.process() never raises by contract; if it did, the callback must
+    # neither leak it to PortAudio nor lose the frame (raw audio is the fallback).
     callbacks = _callbacks_from_a_live_main(monkeypatch)
     logged = []
     monkeypatch.setattr(main, "_log_event", lambda kind, **k: logged.append(kind))

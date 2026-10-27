@@ -1,29 +1,10 @@
 """
-Lexical slot parsing -- pulling numbers, amounts and durations straight
-out of the raw transcript.
+Lexical slot parsing: numbers, amounts and durations pulled from the raw transcript. Parameters come
+from the raw utterance (hint_text), not llm_intent.SCHEMA fields: zero prompt tokens, and identical on
+the fast path and the LLM path. Everything here is a pure function of a string (no win32, COM, audio
+or clock), so tests need no device.
 
-Why here and not in the LLM schema
-----------------------------------
-`llm_intent.SCHEMA` carries exactly five fields (action/app/direction/
-repo/reply) and every one of them costs prompt tokens on every cold
-call -- prefill runs at ~50 tok/s on this project's reference hardware,
-so a new enum field is real latency, paid forever, on every utterance
-whether or not it uses the field.
-
-`describe_screen` and `move_to_monitor` already established the
-alternative: the parameter is read from the *raw utterance text* that
-`dispatch_llm_action` passes through as `hint_text`, never from a schema
-field. That costs zero prompt tokens and -- the part that actually
-matters -- works identically on the fast embedding path and the LLM
-fallback, because both hand the same raw text down. See DECISIONS.md's
-"Screen and window context" for the original reasoning.
-
-This module is the shared, pure implementation of that pattern for
-*numbers*, so volume amounts and timer durations don't each grow their
-own half-correct word-to-number parser. Everything here is a pure
-function of a string: no win32, no COM, no audio, no clock. That is
-deliberate -- it's what lets the tests run with no device present, the
-same constraint `monitors.resolve_monitor_mention` is written under.
+Decisions: docs/decisions/intent-resolution.md
 """
 
 from __future__ import annotations
@@ -32,12 +13,8 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
-# Spelled-out numbers. Whisper transcribes small numbers as words far
-# more often than as digits ("reduce the volume by ten"), and both forms
-# show up in logs/session.jsonl, so both have to work. Capped at the
-# range that's actually plausible in speech for the things this parses
-# -- a volume percentage or a timer length -- rather than trying to be a
-# general numeric parser.
+# Spelled-out numbers: Whisper emits small numbers as words as often as digits, so both must work.
+# Capped to what's plausible for a volume percentage or timer length; not a general parser.
 _UNITS = {
     "zero": 0,
     "one": 1,
@@ -65,9 +42,7 @@ _TENS = {
     "twenty": 20,
     "thirty": 30,
     "forty": 40,
-    # Whisper produces both spellings; "fourty" is wrong but it is what
-    # comes back often enough to be worth accepting rather than losing
-    # the whole utterance to a spelling the user never controlled.
+    # Whisper emits both spellings; "fourty" is wrong but common enough to accept.
     "fourty": 40,
     "fifty": 50,
     "sixty": 60,
@@ -76,17 +51,11 @@ _TENS = {
     "ninety": 90,
 }
 
-# "a"/"an" read as 1 only directly in front of a unit noun ("an hour",
-# "a minute") -- never on their own, or "turn it up a bit" would parse
-# as an amount of 1 rather than the vague-small case below.
+# "a"/"an" read as 1 only directly before a unit noun ("an hour"), else "turn it up a bit" is 1.
 _ARTICLES = {"a", "an"}
 
-# Vague amounts, mapped to concrete steps. These exist because the log
-# has real utterances like "reduce it quite a lot" and "turn it down a
-# bit" -- refusing them and saying "by how much, sir?" would be a
-# clarifying question, and this project's established stance (see
-# window_context.CycleTracker) is to make a sensible choice rather than
-# ask one out loud.
+# Vague amounts mapped to concrete steps: a sensible choice beats asking "by how much?" (the same
+# stance as window_context.CycleTracker).
 _VAGUE_AMOUNTS = {
     "a bit": 5,
     "a little": 5,
@@ -117,9 +86,7 @@ _SECONDS_PER_UNIT = {
     "hrs": 3600,
 }
 
-# An absolute target ("set it to 30") rather than a relative step ("turn
-# it down by 10"). Checked as whole words against the token immediately
-# before the number, so "to" inside "to" of an infinitive can't trip it.
+# Target ("set it to 30") vs step ("down by 10"); whole-word match on the token before the number.
 _ABSOLUTE_MARKERS = {"to", "at"}
 _RELATIVE_MARKERS = {"by"}
 
@@ -127,12 +94,8 @@ _RELATIVE_MARKERS = {"by"}
 @dataclass(frozen=True)
 class Amount:
     """
-    A parsed quantity and whether it was meant as a step or a target.
-
-    `mode` is "relative" for "by 10" and "absolute" for "to 30". The
-    distinction matters: with master volume at 70, "turn it down by 10"
-    means 60 while "turn it down to 10" means 10, and getting that
-    backwards is a loud, immediate, obviously-wrong result.
+    A parsed quantity; mode is "relative" ("by 10") or "absolute" ("to 30"). Getting it backwards is
+    loud and wrong: at volume 70, "down by 10" is 60 but "down to 10" is 10.
     """
 
     value: int
@@ -140,22 +103,14 @@ class Amount:
 
 
 def _words(text: str) -> list[str]:
-    """
-    Lowercased word tokens, punctuation stripped. Hyphens become spaces
-    first so "twenty-five" tokenizes the same as "twenty five" -- Whisper
-    emits both for the same utterance.
-    """
+    """Lowercased word tokens, punctuation stripped; hyphens split so "twenty-five" == "twenty five"."""
     return re.findall(r"[a-z0-9]+", text.lower().replace("-", " "))
 
 
 def _number_at(tokens: list[str], i: int) -> tuple[Optional[int], int]:
     """
-    Read one number starting at `tokens[i]`.
-
-    Returns `(value, tokens_consumed)`, or `(None, 0)` if there isn't a
-    number here. Handles digits ("30"), units ("ten"), tens ("twenty"),
-    and the two-token compound form ("twenty five") -- the compound is
-    why this returns a consumed count rather than just a value.
+    Read one number at tokens[i]: returns (value, tokens_consumed), or (None, 0). Handles digits, units,
+    tens and the two-token compound ("twenty five").
     """
     if i >= len(tokens):
         return None, 0
@@ -170,8 +125,7 @@ def _number_at(tokens: list[str], i: int) -> tuple[Optional[int], int]:
 
     if token in _TENS:
         base = _TENS[token]
-        # "twenty five" -- only a *unit* may follow a tens word, so
-        # "twenty twenty" doesn't silently become 40.
+        # "twenty five": only a *unit* may follow a tens word, so "twenty twenty" isn't 40.
         if i + 1 < len(tokens) and tokens[i + 1] in _UNITS and _UNITS[tokens[i + 1]] < 10:
             return base + _UNITS[tokens[i + 1]], 2
         return base, 1
@@ -186,15 +140,9 @@ def parse_amount(text: str) -> Optional[Amount]:
     """
     Pull a volume-style amount out of an utterance.
 
-    "turn it down by 10"     -> Amount(10, "relative")
-    "set the volume to 30"   -> Amount(30, "absolute")
-    "reduce the volume by 5" -> Amount(5,  "relative")
-    "turn it down a bit"     -> Amount(5,  "relative")
-    "turn it up"             -> None        (caller uses its default step)
-
-    Returns None rather than a zero or a guess when there's no amount at
-    all, so the caller can tell "no number was said" apart from "the
-    number said was 0" -- those mean different things for volume.
+    "turn it down by 10" -> Amount(10, "relative"); "set the volume to 30" -> Amount(30, "absolute");
+    "turn it down a bit" -> Amount(5, "relative"); "turn it up" -> None (caller uses its default step).
+    None means no amount, not zero: those mean different things for volume.
     """
     tokens = _words(text)
     if not tokens:
@@ -205,10 +153,8 @@ def parse_amount(text: str) -> Optional[Amount]:
         if value is None:
             continue
 
-        # A number immediately followed by a time unit is a duration,
-        # not a volume amount ("set a timer for ten minutes"). Bail
-        # rather than reading 10 as a volume step -- both parsers see
-        # the same raw text, so each has to decline what isn't theirs.
+        # A number followed by a time unit is a duration ("timer for ten minutes"), not a volume step:
+        # each parser declines what isn't its own.
         if i + consumed < len(tokens) and tokens[i + consumed] in _SECONDS_PER_UNIT:
             return None
 
@@ -218,16 +164,12 @@ def parse_amount(text: str) -> Optional[Amount]:
         elif previous in _RELATIVE_MARKERS:
             mode = "relative"
         else:
-            # A bare number with no marker ("volume 30", "up 10") reads
-            # as a target far more naturally than as a step in every
-            # phrasing tried, so absolute is the better default here.
+            # A bare number ("volume 30") reads as a target far more than a step: default to absolute.
             mode = "absolute"
 
         return Amount(value, mode)
 
-    # No digits or number words -- fall back to the vague forms. Longest
-    # phrase first so "quite a lot" doesn't match on "a lot" and lose its
-    # own (identical, here, but that's luck) mapping.
+    # No number words: fall back to the vague forms, longest first so "quite a lot" isn't "a lot".
     normalized = " ".join(tokens)
     for phrase in sorted(_VAGUE_AMOUNTS, key=len, reverse=True):
         if phrase in normalized:
@@ -240,16 +182,8 @@ def parse_duration(text: str) -> Optional[int]:
     """
     Pull a duration out of an utterance, in whole seconds.
 
-    "set a timer for ten minutes" -> 600
-    "remind me in an hour"        -> 3600
-    "90 seconds"                  -> 90
-    "an hour and a half"          -> 5400
-    "half an hour"                -> 1800
-    "two and a half minutes"      -> 150
-
-    Multiple units add up ("one hour thirty minutes" -> 5400), which is
-    also how the "and a half" forms are handled rather than as a special
-    case.
+    "set a timer for ten minutes" -> 600; "an hour and a half" -> 5400; "half an hour" -> 1800;
+    "two and a half minutes" -> 150. Multiple units add up ("one hour thirty minutes" -> 5400).
     """
     tokens = _words(text)
     if not tokens:
@@ -262,8 +196,7 @@ def parse_duration(text: str) -> Optional[int]:
     while i < len(tokens):
         token = tokens[i]
 
-        # "half an hour" / "half a minute" -- the fraction leads, so it
-        # can't be picked up by the number reader below.
+        # "half an hour": the fraction leads, so the number reader below can't pick it up.
         if token == "half" and i + 1 < len(tokens):
             rest = tokens[i + 1 :]
             offset = 1 if rest and rest[0] in _ARTICLES else 0
@@ -273,12 +206,8 @@ def parse_duration(text: str) -> Optional[int]:
                 i += 1 + offset + 1
                 continue
 
-        # "an hour", "a minute" -- an article standing in for 1,
-        # optionally extended by a trailing "and a half" ("an hour and
-        # a half" -> 1.5 hours). This is a distinct construction from
-        # the number-leading "two and a half minutes" case below: here
-        # the unit word comes *before* "and a half", not after, so it
-        # needs its own suffix check rather than falling into that one.
+        # "an hour" (article as 1), optionally + "and a half". Distinct from the number-leading case
+        # below: here the unit comes before "and a half".
         if token in _ARTICLES and i + 1 < len(tokens) and tokens[i + 1] in _SECONDS_PER_UNIT:
             unit = _SECONDS_PER_UNIT[tokens[i + 1]]
             after = i + 2
@@ -292,9 +221,7 @@ def parse_duration(text: str) -> Optional[int]:
         if value is not None:
             after = i + consumed
 
-            # "two and a half minutes" -- the unit sits past the
-            # fraction, so read ahead before deciding this number isn't
-            # a duration at all.
+            # "two and a half minutes": the unit sits past the fraction, so read ahead first.
             half = False
             if tokens[after : after + 3] == ["and", "a", "half"]:
                 half = True
@@ -316,13 +243,8 @@ def parse_duration(text: str) -> Optional[int]:
 
 def format_duration(seconds: int) -> str:
     """
-    The inverse of parse_duration -- a whole number of seconds back into
-    words, for speaking a duration back rather than parsing one out of
-    speech ("timer set for {format_duration(...)}, sir"). Coarsest unit
-    first, at most two units (an hour-plus reminder reads naturally as
-    "an hour and ten minutes", not "1 hour, 10 minutes, and 0 seconds"),
-    and singular/plural handled since "1 minutes" is the kind of thing
-    that makes a reply sound generated rather than spoken.
+    Inverse of parse_duration, for speaking a duration back: coarsest unit first, at most two units
+    ("1 hour and 10 minutes"), correct singular/plural.
     """
     seconds = max(0, int(round(seconds)))
     if seconds == 0:
@@ -349,21 +271,9 @@ def format_duration(seconds: int) -> str:
 
 def extract_reminder_label(text: str) -> str:
     """
-    The trailing clause after "to" or "about" in a reminder phrasing --
-    "remind me in an hour to stretch" -> "stretch", "set a timer for ten
-    minutes" -> "" (no marker, a plain unlabeled timer). Whole-word
-    match (spaces on both sides), not a substring check, so nothing
-    inside another word matches by accident.
-
-    Deliberately narrow, like every other parser in this module: handles
-    the natural "in DURATION to LABEL" word order cleanly (the order
-    this project's own real phrasing and the plan this was built from
-    both use), not every possible ordering a reminder could be phrased
-    in -- "remind me to call mom in ten minutes" would pull in "in ten
-    minutes" as part of the label too, since the duration clause follows
-    "to" rather than leading it. Harmless in practice (the label ends up
-    slightly more verbose, not wrong), and parse_duration still finds
-    the duration correctly regardless of where in the text it sits.
+    Trailing clause after " to " or " about " ("remind me in an hour to stretch" -> "stretch"); ""
+    for an unlabeled timer. Whole-word match. Narrow by design: "remind me to call mom in ten
+    minutes" keeps "in ten minutes" in the label (harmless; parse_duration still finds the duration).
     """
     lowered = text.lower()
     for marker in (" to ", " about "):

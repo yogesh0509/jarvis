@@ -1,25 +1,13 @@
 """
-Window ranking for "which one did you mean" -- the piece that was
-missing from actions.py's focus_or_launch_app, which used to take
-windows[0] (whatever EnumWindows happened to yield first) with no
-notion of which monitor you're looking at, which window you used most
-recently, or any word you actually said to disambiguate. Deliberately
-narrow in scope: this module does NOT know what an "app" is or how to
-match a window to one (that stays in actions.py/apps_registry.py) --
-it only takes an already-matched list of candidate hwnds and decides
-which is the best guess, plus builds the metadata that decision needs
-(which monitor a window is on, whether it's minimized, its recency).
+Ranks already-matched candidate windows for "which one did you mean" (hint words, visibility,
+monitor, recency). Knows nothing about apps or apps_registry: decision logic (extract_hints,
+rank_windows, CycleTracker) is pure; win32 is confined to enrich_windows/foreground_monitor_key.
 
-Kept free of any apps_registry/APPS dependency on purpose, so it has
-no import-time coupling to the registry and stays independently
-testable: everything decision-shaped here (extract_hints, rank_windows,
-CycleTracker) is a pure function/class over plain data, with the win32
-calls confined to enrich_windows/foreground_monitor_key.
+Decisions: docs/decisions/window-context.md
 """
 
 import ctypes
 import re
-import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -28,14 +16,9 @@ import win32gui
 import monitors
 from virtual_desktop import is_window_on_current_desktop
 
-# DWM cloaks a window that's on another virtual desktop, and also a
-# suspended/ghost UWP window that's technically IsWindowVisible-true but
-# not actually showing anything (confirmed live: Settings/Input
-# Experience host windows sit cloaked while visible-by-the-API-only).
-# Not a substitute for is_window_on_current_desktop -- that stays the
-# fail-closed authority for the cross-desktop question -- this is a
-# cheap *additional* signal for "is this actually a live window right
-# now", used only to break ties, never to override the desktop check.
+# DWM cloaks windows on other desktops and suspended/ghost UWP windows that IsWindowVisible still
+# reports. Not used by rank_windows: it filters ghost windows out of screen descriptions;
+# is_window_on_current_desktop stays the fail-closed authority.
 _DWM_CLOAKED = 14
 
 
@@ -62,29 +45,17 @@ class WindowInfo:
 
 def enrich_windows(hwnds: "list[int]") -> "list[WindowInfo]":
     """
-    Builds ranking metadata for an already-matched list of candidate
-    hwnds (e.g. actions._find_app_windows' result for one app_key).
-    z_index is just the input list's own order -- callers pass hwnds in
-    EnumWindows order, which is Z-order (topmost/most-recently-active
-    first) as an observed (if undocumented) Windows behavior; this is
-    the same "cheap proxy for MRU" reasoning the codebase already uses
-    for focus_vscode_repo's current-desktop-first tiebreak.
-
-    Never raises on a single bad hwnd (stale/closed between enumeration
-    and here) -- that window is just dropped, not fatal to the others.
+    Ranking metadata for already-matched hwnds. z_index is the input order, assumed to be
+    EnumWindows Z-order (topmost/most recent first; observed, undocumented): a cheap MRU proxy.
+    A stale/closed hwnd is dropped, never fatal to the others.
     """
     result = []
     for z_index, hwnd in enumerate(hwnds):
         try:
             if not win32gui.IsWindow(hwnd):
                 continue
-            # GetWindowRect on a minimized window returns Windows' own
-            # off-screen iconic sentinel (observed: (-32000, -32000,
-            # ...)), which resolves to no monitor at all -- exactly the
-            # windows this ranking cares most about placing correctly.
-            # GetWindowPlacement's rcNormalPosition is the restored
-            # (non-iconified) position regardless of current state, so
-            # it still reflects the real monitor for a minimized window.
+            # Not GetWindowRect: a minimized window reports an off-screen iconic rect that maps to
+            # no monitor; rcNormalPosition is the restored position regardless of state.
             rect = win32gui.GetWindowPlacement(hwnd)[4]
             result.append(
                 WindowInfo(
@@ -105,11 +76,8 @@ def enrich_windows(hwnds: "list[int]") -> "list[WindowInfo]":
 
 def foreground_monitor_key() -> Optional[str]:
     """
-    Which monitor the current foreground window is on -- used as the
-    "current screen" bias in rank_windows. Fails closed to None (no
-    monitor preference applied) on a 0/stale handle -- GetForegroundWindow
-    can return 0 or a handle gone stale before the next call, and win32gui
-    throws on either (crashed the listener thread once).
+    Monitor of the foreground window (rank_windows' "current screen" bias). None on a 0 or stale
+    handle: GetForegroundWindow can return either and win32gui raises on them.
     """
     fg_hwnd = win32gui.GetForegroundWindow()
     if not fg_hwnd or not win32gui.IsWindow(fg_hwnd):
@@ -120,13 +88,8 @@ def foreground_monitor_key() -> Optional[str]:
         return None
 
 
-# Words that carry no disambiguating information for "which window did
-# you mean" -- verbs/fillers from how these commands are actually
-# phrased, not a general-purpose stopword list. Deliberately small and
-# specific rather than borrowed from an NLP library: the failure mode of
-# a missing stopword is just "one harmless extra hint token that happens
-# to match every window and gets dropped anyway" (see extract_hints'
-# "matches everything" rule below), not a wrong answer.
+# Command verbs/fillers, not a general stopword list. A missed one is harmless: a token matching
+# every window is dropped by rank_windows.
 _STOPWORDS = frozenset(
     {
         "the",
@@ -168,18 +131,9 @@ def _words(text: str) -> "list[str]":
 
 def extract_hints(text: str, extra_stopwords: "frozenset[str]" = frozenset()) -> "set[str]":
     """
-    Pulls out whatever's left of an utterance after removing command
-    verbs/fillers and (via extra_stopwords) the app's own name -- e.g.
-    "bring up the chrome window with the football" with app_key "chrome"
-    and its process-name stems as extra_stopwords leaves {"football"}.
-    Pure and app-agnostic; the caller supplies extra_stopwords for
-    whatever app is being disambiguated.
-
-    Tokens shorter than 3 characters are dropped (too weak a signal,
-    and this is where stray single letters from a messy transcript
-    would otherwise land). Returns an empty set for a plain "open
-    chrome" with no hint at all, which rank_windows treats as "no
-    title-based preference" rather than an error.
+    Tokens left after dropping command fillers and extra_stopwords (the app's own name):
+    "bring up the chrome window with the football" -> {"football"}. Tokens under 3 chars are
+    dropped. An empty set means no title preference.
     """
     stop = _STOPWORDS | extra_stopwords
     return {word for word in _words(text) if len(word) >= 3 and word not in stop}
@@ -187,15 +141,8 @@ def extract_hints(text: str, extra_stopwords: "frozenset[str]" = frozenset()) ->
 
 def _score(window: WindowInfo, hint_tokens: "set[str]", preferred_monitor: Optional[str]) -> tuple:
     """
-    Lexicographic score, high-to-low: a title hint match dominates
-    everything (if you named it, that's the answer); then whether the
-    window is actually visible right now (a minimized match loses to a
-    visible one, since focusing "brings up" what you're already looking
-    at in preference to un-hiding something else); then whether it's on
-    the monitor you're currently working on; then recency (z-order).
-    Returned as a tuple so higher is always simply "sorts first" via
-    reverse=True in rank_windows -- no hand-tuned weighted sum to get
-    wrong.
+    Lexicographic, sorted high-first: hint matches, not minimized, on the preferred monitor,
+    recency (z-order). A tuple, not a weighted sum, so a spoken hint always wins.
     """
     title_words = set(_words(window.title))
     hint_matches = len(hint_tokens & title_words) if hint_tokens else 0
@@ -213,14 +160,7 @@ def rank_windows(
     hint_tokens: "set[str]" = frozenset(),
     preferred_monitor: Optional[str] = None,
 ) -> "list[WindowInfo]":
-    """
-    Best guess first. A hint token that matches every candidate carries
-    no disambiguating information, so it's dropped before scoring --
-    without this, a hint mentioning the app's own generic word (missed
-    by the caller's extra_stopwords) would just tie everything and
-    silently fall through to the lower tiers anyway, but dropping it
-    explicitly keeps the scoring honest about what actually discriminated.
-    """
+    """Best guess first. Hint tokens present in every candidate discriminate nothing: dropped."""
     if hint_tokens and windows:
         titles = [set(_words(w.title)) for w in windows]
         hint_tokens = {token for token in hint_tokens if not all(token in title for title in titles)}
@@ -229,18 +169,11 @@ def rank_windows(
 
 class CycleTracker:
     """
-    Lets repeating the same request within a short window cycle to the
-    next-best candidate ("bring up chrome" twice in a row raises a
-    different Chrome window the second time) without ever asking a
-    clarifying question out loud.
+    Repeating the same request within CYCLE_WINDOW_SECONDS cycles to the next-best candidate.
 
-    The candidate list is frozen on the first request of a cycle and
-    never re-ranked on a repeat -- deliberately: focusing a window
-    changes its Z-order, so re-ranking between calls would put the
-    window just raised back at the top and make "the other one" oscillate
-    between the same two windows forever instead of advancing. `now` is
-    a parameter rather than read internally so this is testable without
-    real timing.
+    The candidate list is frozen on the first request and never re-ranked on a repeat: focusing
+    reorders Z-order and "the other one" would oscillate between two windows. `now` is a
+    parameter for testability.
     """
 
     CYCLE_WINDOW_SECONDS = 12.0
@@ -253,10 +186,8 @@ class CycleTracker:
 
     def choose(self, key: tuple, ranked: "list[WindowInfo]", now: float) -> Optional[WindowInfo]:
         """
-        `key` should capture everything that makes two requests "the
-        same ask" (e.g. (action, app_key, frozenset(hint_tokens))) --
-        a different key always starts a fresh cycle at index 0.
-        Returns None if `ranked` is empty (nothing to choose from).
+        `key` identifies "the same ask", e.g. (action, app_key, frozenset(hint_tokens)); a new key
+        restarts at index 0. Returns None if `ranked` is empty.
         """
         if not ranked:
             self._key = None
@@ -266,8 +197,7 @@ class CycleTracker:
         is_repeat = key == self._key and (now - self._last_ts) <= self.CYCLE_WINDOW_SECONDS and self._hwnds
 
         if is_repeat:
-            # Prune hwnds that closed since the list was frozen, but
-            # keep the frozen order and current position otherwise.
+            # Prune hwnds closed since the list was frozen; keep order and position.
             surviving = [h for h in self._hwnds if h in by_hwnd]
             if surviving:
                 self._index = (self._index + 1) % len(surviving)

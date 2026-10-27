@@ -1,10 +1,7 @@
 """
-Regression test for the VAD chunk-size fix (vad.py): feeding
-main.py-native 1280-sample chunks (openWakeWord's chunk size, off
-Silero's trained 512-sample grid) used to measurably inflate the
-false-positive rate on plain noise. This pins that rate to roughly its
-native-window level so a future change can't silently reintroduce the
-mismatch.
+Regression test for the VAD chunk-size fix: 1280-sample chunks, off Silero's 512
+grid, inflated the false-positive rate on noise. Pins it near the native-window
+level (docs/decisions/listening-sessions.md).
 """
 
 import numpy as np
@@ -29,11 +26,7 @@ def _false_positive_rate(signal: np.ndarray) -> float:
 
 
 def test_white_noise_false_positive_rate_stays_low():
-    # Before the fix (VAD fed 1280-sample chunks directly): ~8% mean
-    # across seeds. After (rebuffered to native 512-sample windows):
-    # ~1-2%, matching 512/1536-chunk behavior. A generous 5% ceiling
-    # catches a regression back toward the old behavior without being
-    # flaky about exact percentages.
+    # A generous 5% ceiling catches a regression to unrebuffered chunks without flaking.
     rates = []
     for seed in range(5):
         rng = np.random.default_rng(seed)

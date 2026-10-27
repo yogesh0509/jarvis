@@ -1,14 +1,8 @@
 """
-Tests for the reply phrase pools.
-
-The interesting assertions are structural rather than about wording.
-Every key actions.py and main.py reference has to exist (a typo'd key
-returns an empty string, which is silence where a reply should be --
-worse than a wrong phrase, because nothing is logged); every variant
-with a placeholder has to be formattable with the arguments the call
-site actually passes; and no variant may lead with a lowercase
-placeholder, which was a real defect caught here -- "next desktop, sir."
-is a fragment, not a sentence.
+Structural tests for the reply phrase pools, not wording: every referenced key
+must exist (a typo'd key returns "", a silent reply), every variant must format
+with the call site's arguments, and none may lead with a lowercase placeholder
+("next desktop, sir." is a fragment).
 """
 
 import re
@@ -29,12 +23,7 @@ def test_every_variant_is_formattable_with_its_own_placeholders():
 
 
 def test_placeholder_sets_are_consistent_within_a_pool():
-    """
-    A call site passes one fixed set of keyword arguments, so a pool
-    where one variant wants {app} and another wants {repo} raises
-    KeyError on whichever one happens to be picked -- an error that only
-    shows up some of the time.
-    """
+    """A call site passes one fixed kwarg set; a pool mixing {app} and {repo} raises KeyError intermittently."""
     for key, options in phrases.PHRASES.items():
         sets = {frozenset(PLACEHOLDER.findall(option)) for option in options}
         assert len(sets) == 1, f"{key} has inconsistent placeholders: {sets}"
@@ -63,10 +52,7 @@ def test_no_pool_is_empty_and_none_has_duplicates():
 
 
 def test_pick_never_repeats_itself_back_to_back():
-    """
-    The point of the module. Pool size matters much less than this --
-    an immediate repeat is what actually gets noticed as robotic.
-    """
+    """An immediate repeat is what reads as robotic; pool size matters less."""
     previous = None
     for _ in range(200):
         choice = phrases.pick("minimize_ok")
@@ -95,11 +81,7 @@ def test_unknown_key_returns_empty_rather_than_raising():
 
 
 def test_unknown_key_is_noted_not_just_silently_swallowed(monkeypatch):
-    """
-    The silence itself stays exactly as designed (see the test above) --
-    but it used to be completely untraceable afterward, with no record
-    anywhere that anything had gone wrong.
-    """
+    """The silence stays, but a missing key must leave a trace in the log."""
     noted = []
     monkeypatch.setattr(phrases.hud, "note", lambda text: noted.append(text))
     phrases.pick("no_such_key")
@@ -108,13 +90,8 @@ def test_unknown_key_is_noted_not_just_silently_swallowed(monkeypatch):
 
 def test_sir_is_not_on_every_single_line():
     """
-    The original replies ended in "sir" 100% of the time, which reads as
-    a template rather than a butler.
-
-    Asserted across the corpus rather than per pool: a few pools
-    legitimately want it on every variant (boot, shutdown, apologising
-    for an error are exactly the formal moments where it belongs). What
-    mattered was the overall density, not any individual pool.
+    Overall "sir" density must stay low; asserted across the corpus, since a few
+    pools (boot, shutdown, apology) legitimately use it on every variant.
     """
     everything = [o for options in phrases.PHRASES.values() for o in options]
     with_sir = [o for o in everything if "sir" in o.lower()]
@@ -158,10 +135,7 @@ def test_call_sites_render_cleanly(key, kwargs):
 
 
 def test_actions_only_references_keys_that_exist():
-    """
-    A typo'd key is silent -- pick() returns "" and the action reports
-    nothing at all. Nothing else in the system would catch that.
-    """
+    """A typo'd key is silent (pick() returns ""); nothing else would catch it."""
     source = open(actions.__file__, encoding="utf-8").read()
     used = set(re.findall(r'phrases\.pick\(\s*"([^"]+)"', source))
     assert used, "expected actions.py to use the phrase pools"
@@ -190,14 +164,7 @@ def test_tts_only_references_keys_that_exist():
 
 
 def test_every_phrase_pool_is_referenced_by_some_call_site():
-    """
-    The other half of the "typo'd key is silent" problem: a key nobody
-    ever picks isn't broken, but it's dead weight at best and a sign
-    something meant to use it doesn't -- confirmed for real with
-    "audio_trouble", defined here since early on and picked from
-    nowhere for just as long, while the one call site that should have
-    used it hardcoded its own near-duplicate wording instead.
-    """
+    """A pool nobody picks is dead weight, and a sign its call site hardcodes its own wording."""
     import main
     import timers
     import tts

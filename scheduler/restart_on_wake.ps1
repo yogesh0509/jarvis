@@ -36,7 +36,7 @@ param(
 
 function Start-NewTerminal {
     # -F before -p, always: the other order silently launches nothing
-    # (DECISIONS.md, "Voice replies and terminal theming").
+    # (docs/decisions/hud.md).
     & $WtExe -F -p Jarvis
 }
 

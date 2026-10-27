@@ -1,34 +1,11 @@
 """
-Timers and reminders -- "set a timer for ten minutes", "remind me in an
-hour to stretch", "cancel the timer", "how much time is left".
+Timers and reminders: set/cancel/list, with one polling thread driving a live HUD countdown.
+Firing goes through tts.speak()/earcons.play(), which mic-mute themselves so the alarm isn't
+transcribed as a command. Timers persist via memory.py; restore() re-arms them at boot (they must
+survive the quit-on-sleep cycle) and fires an overdue one immediately. Leaf module: imports neither
+main nor actions.
 
-A single background polling thread, the same shape as
-output_monitor.py's, rather than one threading.Timer per active timer
-(the approach main.py's push-to-talk hold-threshold confirmation
-uses) -- that shape fits push-to-talk's "exactly one thing, briefly
-pending" case; this one naturally wants a live countdown pushed to the
-HUD every second regardless of how many timers are running or when
-they're due, which one thread doing one tick loop gives for free.
-
-Firing goes through tts.speak() and earcons.play() -- both already
-handle their own mic-muting (tts._begin_speaking/_end_speaking) the
-same way every other spoken reply and cue in this codebase does, so a
-timer going off doesn't get transcribed as a fresh command the way an
-untracked sound would (see earcons.py's own module docstring for the
-bug class this avoids).
-
-Persisted through memory.py so a timer survives the quit-on-sleep
-cycle (main.py's own restart-on-wake, not just an ordinary pause): set
-a timer, put the machine to sleep, and the restored process picks up
-exactly where the durable record says it should, including firing
-immediately (with a note it's late) if it was actually due while the
-process was down.
-
-Deliberately a leaf module, like window_context.py/monitors.py: no
-import of main.py or actions.py. actions.py's own timer-shaped actions
-are thin wrappers that call into this module and translate its plain
-dict/None returns into actions.Outcome + phrases.pick() text, the same
-relationship actions.py already has with monitors.resolve_monitor_mention.
+Decisions: docs/decisions/system-actions.md
 """
 
 import threading
@@ -61,10 +38,8 @@ def _persist_locked() -> None:
 
 def set_timer(seconds: int, label: str = "") -> dict:
     """
-    Schedules a new timer `seconds` from now and returns its record --
-    {id, label, set_at, fires_at, duration_seconds}. label is "" for a
-    plain timer ("set a timer for ten minutes") or free text for a
-    reminder ("remind me in an hour to stretch" -> label="stretch").
+    Schedule a timer `seconds` from now; returns {id, label, set_at, fires_at, duration_seconds}.
+    label is "" for a plain timer or free text for a reminder ("... to stretch" -> "stretch").
     """
     now = time.time()
     record = {
@@ -85,15 +60,9 @@ def set_timer(seconds: int, label: str = "") -> dict:
 
 def cancel_most_recent(label: str = "") -> "dict | None":
     """
-    Cancels a timer and returns its record, or None if there was
-    nothing to cancel. With a label, matches the most recently set
-    timer whose own label contains it (a substring match, same
-    tolerance window_context.extract_hints/fuzzy_match use elsewhere in
-    this codebase for spoken text); with no label, cancels whichever
-    timer was set most recently -- the one a bare "cancel the timer"
-    said right after setting it almost always means, and this project's
-    own established habit (window_context.CycleTracker) is to make a
-    sensible choice rather than ask a clarifying question out loud.
+    Cancel a timer and return its record, or None if there was none. With a label: the most recently
+    set timer whose label contains it (substring), else the most recent overall. A bare cancel takes
+    the most recent one -- a sensible choice beats a clarifying question.
     """
     with _lock:
         if not _active:
@@ -133,20 +102,14 @@ def _speak_firing(record: dict, overdue: bool) -> None:
     else:
         text = phrases.pick("timer_done_unlabeled")
     if overdue:
-        # Restored from a sleep/restart cycle after its own fire time
-        # already passed -- said once, so a late notification doesn't
-        # silently read as an on-time one.
+        # Restored after its fire time passed: say so, so a late notification doesn't read as on-time.
         text = phrases.pick("timer_overdue_prefix") + " " + text
     earcons.play("timer_done")
     tts.speak(text)
 
 
 def _push_countdown() -> None:
-    """
-    Pushed to the HUD every tick regardless of whether anything changed
-    -- see hud.set_timer_countdown's own docstring for why this is a
-    push, not something the render loop pulls.
-    """
+    """Push the countdown to the HUD every tick whether or not it changed (see hud.set_timer_countdown)."""
     with _lock:
         soonest = _active[0] if _active else None
         count = len(_active)
@@ -185,12 +148,8 @@ def _ensure_running() -> None:
 
 def restore() -> None:
     """
-    Called once at boot. Re-arms every timer memory.json still has on
-    record -- a quit-on-sleep/restart-on-wake cycle (main.py's own
-    scheduled tasks, see scheduler/README.md) must not silently drop a
-    timer that was running when the machine went down. One already due
-    by the time this runs fires immediately, marked overdue rather than
-    silently dropped or silently treated as on-time.
+    Called once at boot: re-arm every timer memory.json still holds, so a quit-on-sleep/restart-on-wake
+    cycle (scheduler/README.md) doesn't drop one. A timer already due fires immediately, marked overdue.
     """
     with _lock:
         _active[:] = _sorted_by_fire_time(memory.get("timers", []))

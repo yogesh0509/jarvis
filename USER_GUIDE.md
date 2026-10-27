@@ -1,9 +1,8 @@
 # Jarvis -- User Guide
 
 What you can say to Jarvis, the states it can be in, and the `jarvis`
-command line. For the reasoning behind any of this -- real bugs,
-measurements, rejected alternatives -- see `DECISIONS.md`; for open
-issues and recovery steps, see `KNOWN_LIMITATIONS.md`.
+command line. Design reasoning lives in `docs/decisions/`; recovery
+steps are under Troubleshooting at the end.
 
 ## What you can say
 
@@ -16,7 +15,7 @@ folder windows close with it, the same as Task Manager's Restart.
 
 **Talking to it**
 - "hey jarvis", wait for "Yes, sir?", then speak -- hands-free, for everyday use
-- Hold Right Ctrl, speak, let go -- push-to-talk; works in any state, including paused.
+- Hold Right Ctrl for about a second (a tap does nothing), speak, let go -- push-to-talk; works in any state, including paused.
 - "hey jarvis" works over music, a video or a call -- Jarvis cancels out whatever your computer is playing and listens for your voice underneath it.
 - Hold Right Ctrl while it's talking to cut off a long reply and speak immediately
 - An unfamiliar phrasing takes a couple seconds longer (local AI fallback) -- it says "One moment, sir" while it thinks; that's normal, not a hang
@@ -40,6 +39,13 @@ folder windows close with it, the same as Task Manager's Restart.
 - "take a screenshot" -- the screen your focused window is on; "screenshot my laptop screen" / "the monitor" / "the other screen" for a specific one, "both screens" for everything. Saved to Windows' own Screenshots folder (OneDrive's, if Pictures is backed up there)
 - "restart windows explorer" / "restart the taskbar" -- what Task Manager's Restart does for Windows Explorer; you have to say "explorer", "taskbar" or "start menu" ("restart my computer" gets a polite no -- it can't restart the PC)
 
+- "open snipping tool" / "take a snip" -- starts Windows' interactive snip (Win+Shift+S)
+- "how's my battery" / "how much memory/disk is free" -- system status, read aloud
+
+**Timers and reminders**
+- "set a timer for ten minutes", "remind me in an hour to stretch" -- a live countdown shows in the terminal; timers survive a restart (one that came due while Jarvis was off fires on boot)
+- "cancel the timer", "how much time is left"
+
 **VS Code**
 - "switch to the bdk_wallet window in vscode" -- jumps to the open window whose title contains that name
 
@@ -53,7 +59,7 @@ folder windows close with it, the same as Task Manager's Restart.
 
 **Small talk**
 - Greetings, "what time is it", "tell me a joke" -- an in-character reply; genuinely offline, so no weather/news/live search, and it says so rather than making something up
-- "thank you" / "thanks" / "okay" / "bye" get an instant, in-character acknowledgment. 
+- "thank you" / "thanks" / "okay" get an instant, in-character acknowledgment ("bye" closes the conversation, like "power down"). 
 - "open chrome" then "minimize it" -- remembers the last app an action touched, for one turn
 
 **Dictation**
@@ -121,7 +127,8 @@ A few things the diagram alone doesn't show:
 | Bright cyan, pulsing | Recording |
 | Green | Dictating |
 | Amber | Thinking (LLM fallback) |
-| Near-black | Low power / paused |
+| Near-black | Low power (deep sleep) |
+| Grey | Off duty (paused) |
 
 ## `jarvis` command line
 
@@ -139,5 +146,8 @@ jarvis quit            # stop it completely, with the spoken goodbye
 jarvis quit silent     # ...without the goodbye -- used by the sleep-triggered quit
 ```
 
-`NO MIC SIGNAL` in `status` means the microphone itself has gone dead
-(not a Jarvis bug).
+## Troubleshooting
+
+- `NO MIC SIGNAL` in `status` means the capture driver is delivering constant digital silence (seen after a long suspend). Restarting Jarvis does **not** fix it, and Windows keeps reporting the mic as fine. In order: (1) Settings -> System -> Sound -> Input, switch the input device away and back; (2) elevated PowerShell: `Restart-Service AudioEndpointBuilder -Force`; (3) disable and re-enable the microphone's driver in Device Manager (Sound, video and game controllers). Then `jarvis quit` and `jarvis start`.
+- Wake word does nothing while music plays: check `jarvis status` / `jarvis aec on`. With echo cancellation off, any system audio pauses the wake word; push-to-talk always works.
+- After sleep, Jarvis comes back by itself in the same window (see `scheduler/README.md`).

@@ -1,10 +1,7 @@
 """
-Regression test for the COM thread-affinity fix (virtual_desktop.py):
-the manager used to be a single global, created on whichever thread
-called first -- a raw comtypes pointer used from a second thread
-silently returned wrong answers. Now it's thread-local. This confirms
-a manager obtained on one (now-dead) thread doesn't poison the result
-seen by later threads calling in fresh.
+Regression test: virtual_desktop's COM manager is thread-local (a raw comtypes
+pointer used from another thread silently answers wrong). A manager from a
+now-dead thread must not poison fresh threads.
 """
 
 import threading

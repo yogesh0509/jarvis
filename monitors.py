@@ -1,38 +1,12 @@
 r"""
-Monitor identification -- maps a physical display to a stable, speakable
-name ("laptop" vs "monitor") so window-selection code (window_context.py)
-and voice commands can refer to "my monitor"/"the laptop screen" instead
-of Windows' own renumbering-prone `\\.\DISPLAYn` device names.
+Names each physical display ("laptop", "monitor", ...) so window code and voice commands can say
+"my monitor" instead of Windows' renumbering-prone `\\.\DISPLAYn` names.
 
-Two Win32 layers, deliberately kept separate:
-  - `EnumDisplayMonitors`/`GetMonitorInfo` (pywin32, already a dependency)
-    gives geometry and the primary-monitor flag. Confirmed live on a
-    two-screen setup: the PRIMARY monitor is the *external* one here, not
-    the laptop panel -- so `is_primary` cannot be used as an "is this the
-    laptop" heuristic; it's the wrong signal entirely on this exact
-    machine.
-  - `QueryDisplayConfig`/`DisplayConfigGetDeviceInfo` (raw ctypes -- not
-    wrapped by pywin32) gives `outputTechnology`, which distinguishes
-    `DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL` (a laptop's own panel)
-    from HDMI/DisplayPort/DVI (an external monitor) -- confirmed live,
-    correctly identifying the laptop panel as internal on the same
-    two-screen setup where the primary-flag heuristic gets it backwards.
-    No new dependency: `ctypes.windll.user32` ships with the OS.
+Laptop-vs-external comes from QueryDisplayConfig's outputTechnology (raw ctypes), NOT the primary
+flag (the primary is the external screen on the reference machine). If that query fails, fall back
+to neutral "screen_N" names: never guess which one is the laptop.
 
-Fails closed to neutral names ("screen_1", "screen_2", ...) if
-QueryDisplayConfig is unavailable or its shape doesn't match what's
-expected here (a VM, RDP session, or unusual driver) -- never guesses
-which one is the laptop. A wrong guess here is the worst kind of wrong:
-"move this to my monitor" silently moving it to the laptop instead reads
-as Jarvis doing the opposite of what was asked, whereas a neutral name
-just means voice commands naming "laptop"/"monitor" don't resolve and
-window_context.py's other ranking signals (hint text, recency) carry the
-decision instead.
-
-Deliberately NOT frozen at import time the way apps_registry.APPS is --
-monitors get plugged and unplugged mid-session, unlike installed apps.
-Cached with a short TTL instead (see list_monitors), refreshed
-automatically once the cache goes stale.
+Decisions: docs/decisions/screens-windows.md
 """
 
 import contextlib
@@ -44,8 +18,7 @@ from typing import Optional
 
 import win32api
 
-# DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, from the Windows SDK's
-# wingdi.h -- the sentinel value ctypes has no built-in name for.
+# DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL (wingdi.h); ctypes has no named constant.
 _OUTPUT_TECHNOLOGY_INTERNAL = 0x80000000
 _QDC_ONLY_ACTIVE_PATHS = 2
 _DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2
@@ -89,9 +62,7 @@ class _DISPLAYCONFIG_PATH_INFO(ctypes.Structure):
 
 
 class _DISPLAYCONFIG_MODE_INFO(ctypes.Structure):
-    # Fields beyond the header are a union this project never reads --
-    # a fixed byte blob sized to the real struct is enough to keep
-    # QueryDisplayConfig's array stride correct.
+    # Union past the header is never read; a fixed blob keeps the array stride correct.
     _fields_ = [
         ("infoType", wintypes.UINT),
         ("id", wintypes.UINT),
@@ -136,16 +107,14 @@ class MonitorInfo:
     is_internal: bool
     is_primary: bool
     friendly_name: str  # "" for an internal panel or when unavailable
-    rect: "tuple[int, int, int, int]"  # (left, top, right, bottom), virtualized coords -- see module note
+    rect: "tuple[int, int, int, int]"  # (left, top, right, bottom), DPI-virtualized coords
     work_rect: "tuple[int, int, int, int]"
 
 
 def _query_output_technologies() -> "dict[str, int]":
     """
-    GDI device name -> DISPLAYCONFIG_OUTPUT_TECHNOLOGY_* for every active
-    path, via QueryDisplayConfig. Returns {} on any failure (missing API,
-    unexpected return code, a struct field ctypes couldn't marshal) --
-    the caller falls back to neutral naming rather than guessing.
+    GDI device name -> outputTechnology for every active path. Returns {} on any failure; the
+    caller then falls back to neutral naming.
     """
     try:
         user32 = ctypes.windll.user32
@@ -188,18 +157,10 @@ def _classify(
     output_technologies: "dict[str, int]",
 ) -> "list[MonitorInfo]":
     """
-    Pure -- no win32 calls -- so this is testable with synthetic monitor
-    lists. `raw_monitors` is (device, rect, work_rect, is_primary);
-    `output_technologies` is device -> outputTechnology from
-    _query_output_technologies (possibly empty, if that failed).
+    Pure. `raw_monitors` is (device, rect, work_rect, is_primary); `output_technologies` may be {}.
 
-    Naming: the internal panel (if identified) is always "laptop". The
-    first external monitor is "monitor"; a second, third, ... external
-    gets "monitor_2", "monitor_3" (realistically rare -- most setups have
-    at most one external). If output_technologies is empty (query
-    failed) or doesn't cover every device, every monitor falls back to
-    neutral "screen_1", "screen_2", ... in enumeration order -- fails
-    closed rather than guessing which one is the laptop.
+    The internal panel is "laptop"; externals are "monitor", "monitor_2", ... If technologies are
+    missing for any device, every monitor gets "screen_1", "screen_2", ... (fails closed).
     """
     known = output_technologies and all(device in output_technologies for device, *_ in raw_monitors)
     if not known:
@@ -239,20 +200,14 @@ def _classify(
     return result
 
 
+# Short TTL instead of a display-change event (needs a message pump); called per candidate window.
 _CACHE_TTL_SECONDS = 10.0
 _cache: "Optional[list[MonitorInfo]]" = None
 _cache_ts = 0.0
 
 
 def list_monitors(*, force_refresh: bool = False) -> "list[MonitorInfo]":
-    """
-    All active monitors, classified. Cached for _CACHE_TTL_SECONDS --
-    cheap to call (a few hundred microseconds measured) but not free,
-    and this can be called once per candidate window during ranking.
-    Not invalidated by a display-change event (that would need a message
-    pump); a short TTL is the simpler tradeoff for a value that changes
-    only when a cable gets plugged or unplugged.
-    """
+    """All active monitors, classified, cached for _CACHE_TTL_SECONDS."""
     global _cache, _cache_ts
     now = time.monotonic()
     if not force_refresh and _cache is not None and (now - _cache_ts) < _CACHE_TTL_SECONDS:
@@ -270,14 +225,9 @@ def list_monitors(*, force_refresh: bool = False) -> "list[MonitorInfo]":
 
 
 # --- physical pixels, for screen grabs only ---------------------------------
-#
-# Every rect above is DPI-virtualized (this process is DPI-unaware -- see
-# plan_move_rect). PIL's ImageGrab always captures in *physical* pixels,
-# so a virtualized rect crops the wrong area of any screen not at 100%.
-# Confirmed live: the laptop panel (125%) reports as 1536x864 here, and
-# screenshot_window's crop of a window on it came back solid black.
-# Switched per thread, only around the call that needs it, and restored
-# -- never process-wide, for the reason plan_move_rect gives.
+# Rects here are DPI-virtualized (process is DPI-unaware); PIL ImageGrab uses physical pixels.
+# Switch awareness per thread only around the grab, never process-wide (see plan_move_rect).
+# See docs/decisions/system-actions.md
 _DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
 _user32_dpi = ctypes.WinDLL("user32")  # own function objects, so these argtypes stay local
 _user32_dpi.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
@@ -321,15 +271,8 @@ def monitor_key_for_rect(rect: "tuple[int, int, int, int]") -> Optional[str]:
 
 
 # --- spoken-mention resolution --------------------------------------------
-#
-# Word -> monitor key. Shared vocabulary for describe_screen ("what's on
-# my laptop screen") and, later, any command that needs to target a
-# named screen -- kept in one place so it only needs tuning once.
-# Deliberately excludes numbered forms ("screen 2", "the second
-# monitor") -- EnumDisplayMonitors' enumeration order carries no
-# user-facing meaning (confirmed live: it does not even agree with
-# is_primary, let alone a left-to-right/first-to-second reading a user
-# would expect), so a number is refused rather than guessed at.
+# Word -> monitor key, shared by describe_screen and any command naming a screen.
+# Numbered forms are deliberately absent: enumeration order has no user-facing meaning.
 _LAPTOP_WORDS = {"laptop", "internal", "builtin", "notebook"}
 _EXTERNAL_WORDS = {"monitor", "external", "display", "big"}
 _OTHER_WORDS = {"other", "another", "opposite", "second"}
@@ -345,22 +288,11 @@ def resolve_monitor_mention(
     text: str, monitors_list: "list[MonitorInfo]", current_key: "Optional[str]" = None
 ) -> "tuple[Optional[str], str]":
     """
-    Pure -- no win32 -- resolves a spoken mention of a screen ("my
-    laptop", "the other monitor", "the big screen") against
-    `monitors_list` to a monitor key. Returns (key, "ok") on success, or
-    (None, reason) when it can't be resolved:
-      - "none"      -- no screen word found at all; caller should treat
-                        this as "no screen was named", not an error.
-      - "unnamed"    -- a screen word was used but nothing in
-                        monitors_list matches it (no internal panel
-                        found, or the fail-closed screen_N naming means
-                        "laptop"/"monitor" don't resolve to anything).
-      - "numbered"   -- a specific number was used; declined on
-                        principle (see module note above), never guessed.
-      - "single"     -- "the other screen" with only one monitor, which
-                        has nothing to mean.
-      - "ambiguous"  -- "the other screen" with 3+ monitors and no way
-                        to know which "other" is meant.
+    Pure. Resolve a spoken screen mention ("my laptop", "the other monitor") to a monitor key.
+    Returns (key, "ok") or (None, reason):
+      "none" no screen word (not an error); "unnamed" word used but no monitor matches (incl.
+      fail-closed screen_N naming); "numbered" declined, never guessed; "single" "other" with one
+      monitor; "ambiguous" "other" with 3+ monitors.
     """
     words = set(text.lower().replace("'", "").split())
     if words & _NUMBER_WORDS:
@@ -370,13 +302,8 @@ def resolve_monitor_mention(
 
     by_key = {m.key: m for m in monitors_list}
 
-    # "other" checked first, deliberately ahead of the laptop/external
-    # word checks below -- "my other monitor" said while already on the
-    # monitor means "the other one" (the laptop), not "stay on the
-    # monitor because the phrase happens to contain the word too".
-    # Confirmed as a real ordering bug during testing: checking
-    # laptop/external first made "other monitor" a no-op when already on
-    # the monitor, instead of switching to the laptop as intended.
+    # "other" is checked before the laptop/external words: "my other monitor" said while on the
+    # monitor means the laptop, not "stay here".
     if words & _OTHER_WORDS:
         if len(monitors_list) <= 1:
             return None, "single"
@@ -409,27 +336,13 @@ def plan_move_rect(
     min_size: "tuple[int, int]" = (320, 200),
 ) -> "tuple[int, int, int, int]":
     """
-    Pure -- no win32 -- proportional remap of a window's rect from one
-    monitor's work area into another's, preserving relative position and
-    size rather than preserving absolute pixels: a window occupying 60%
-    of the source screen's width occupies 60% of the target's, not 100%
-    clipped or a fixed size that ignores how different the two screens
-    are. This is what Windows' own Win+Shift+Arrow does, and it handles
-    both shrinking (external -> laptop) and growing (laptop -> external)
-    symmetrically with no special-casing.
+    Pure. Proportionally remap window_rect from source_work into target_work (relative position
+    and size preserved, like Win+Shift+Arrow), clamped inside target_work with a min_size floor.
+    Zero-area work rects fall back to an inset placement.
 
-    Not DPI compensation -- this project's process is DPI-unaware, so
-    every rect already lives in the same virtualized coordinate space
-    (see monitors.py's module docstring); the ratio math here is purely
-    about screen-to-screen proportion, nothing to do with per-monitor
-    scaling. Do not "fix" this by adding SetProcessDpiAwareness -- that
-    would change every rect this module and window_context.py already
-    produce, all at once.
-
-    Clamped to fit entirely inside target_work, with a minimum-size
-    floor so a pathological ratio can't produce an unusable sliver.
-    Degenerate input (a zero-area source or target work rect) falls back
-    to a safe inset placement rather than dividing by zero.
+    Not DPI compensation: the process is DPI-unaware, so all rects share one virtualized space.
+    Never add SetProcessDpiAwareness; it would change every rect this module and window_context
+    produce.
     """
     sl, st, sr, sb = source_work
     sw, sh = sr - sl, sb - st

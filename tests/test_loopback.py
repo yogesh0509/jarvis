@@ -1,7 +1,6 @@
 """
-Tests for loopback.py's pure helpers -- Framer and GapFiller, the two
-pieces with logic worth pinning. The WASAPI stream itself needs a real
-render device, which the test environment deliberately doesn't have.
+Tests for loopback.py's pure helpers (Framer, GapFiller). The WASAPI stream itself
+needs a real render device and is not tested.
 """
 
 import numpy as np
@@ -16,9 +15,7 @@ def test_framer_emits_only_whole_frames_and_carries_the_rest():
     assert len(frames) == 2
     assert all(len(f) == FRAME_SAMPLES for f in frames)
 
-    # The 50 left over must lead the next frame, not be dropped -- a
-    # reference timeline that silently loses samples at every packet
-    # boundary drifts against the mic for good.
+    # The 50 left over must lead the next frame; dropping them drifts the reference against the mic.
     frames = framer.push(np.zeros(FRAME_SAMPLES - 50, dtype=np.float32))
     assert len(frames) == 1
     assert np.all(frames[0][:50] == 1.0)
@@ -58,9 +55,7 @@ def test_gap_filler_synthesizes_the_whole_gap_once_the_endpoint_goes_idle():
 
 
 def test_gap_filler_does_not_drift_short_over_many_fills():
-    # int() truncation per fill would shave a fraction of a sample each
-    # time if the mark jumped to "now"; advancing by exactly what was
-    # emitted keeps the total honest.
+    # Advance the mark by exactly what was emitted; jumping to "now" shaves a fraction per int() fill.
     gaps = GapFiller(sample_rate=16000, fill_after_seconds=0.03)
     gaps.on_data(0.0)
     total = 0

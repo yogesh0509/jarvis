@@ -16,3 +16,11 @@ models/
 # learned_seeds.json and seed_promotion_state.json all live under logs/ too
 logs/
 *.log
+
+# Claude Code local-only config
+.claude/settings.local.json
+CLAUDE.local.md
+.ruff_cache/
+
+# Hygiene hook cache of last-seen-clean file stamps (per machine)
+tools/.hygiene_cache.json

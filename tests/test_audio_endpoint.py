@@ -1,9 +1,4 @@
-"""
-Tests for audio_endpoint._clamp_scalar -- the one piece of decision
-logic in that module kept COM-free, same reasoning as
-test_output_monitor.py: no audio device is assumed present (CLAUDE.md),
-so nothing that actually calls IAudioEndpointVolume is exercised here.
-"""
+"""Tests for audio_endpoint._clamp_scalar, the COM-free decision logic; nothing calls IAudioEndpointVolume."""
 
 from audio_endpoint import _clamp_scalar
 

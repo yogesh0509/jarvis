@@ -1,0 +1,5 @@
+target-version = "py312"
+extend-exclude = [".venv", "models", "logs"]
+
+[lint]
+select = ["F", "E9"]

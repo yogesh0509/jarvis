@@ -1,17 +1,12 @@
 """
-Tests for monitors._classify and the point/rect lookup helpers -- the
-pure decision logic, kept separate from the win32/ctypes calls in
-list_monitors() so this runs with no real display hardware assumptions
-(see CLAUDE.md: tests run with no window manager present).
+Tests for monitors._classify and the point/rect lookup helpers: pure decision
+logic, separate from list_monitors()'s win32 calls, so no display hardware needed.
 """
 
 import monitors
 
-# A verified-live two-screen layout: an external monitor at (0,0) as
-# Windows' primary, and a laptop panel below it -- deliberately NOT a
-# side-by-side layout, since that's what this project's actual reference
-# machine looks like and it's the case that breaks a left/right or
-# primary-is-laptop assumption.
+# Two-screen layout: external monitor at (0,0) as primary, laptop panel below it.
+# Deliberately not side-by-side, which would hide left/right or primary-is-laptop assumptions.
 _EXTERNAL = (r"\\.\DISPLAY1", (0, 0, 1920, 1080), (0, 0, 1920, 1080), True)
 _LAPTOP = (r"\\.\DISPLAY2", (697, 1080, 2233, 1944), (697, 1080, 2233, 1944), False)
 _TECH = {r"\\.\DISPLAY1": 5, r"\\.\DISPLAY2": 0x80000000}  # HDMI, INTERNAL
@@ -30,9 +25,7 @@ def test_classify_identifies_internal_panel_even_when_it_is_not_primary():
 
 
 def test_classify_falls_back_to_neutral_names_when_technology_query_failed():
-    # Empty dict simulates QueryDisplayConfig failing entirely (VM, RDP,
-    # an unusual driver) -- must fail closed to neutral names, never
-    # guess which one is the laptop.
+    # QueryDisplayConfig failed entirely (VM, RDP): fail closed to neutral names, never guess.
     result = monitors._classify([_EXTERNAL, _LAPTOP], {})
     assert [m.key for m in result] == ["screen_1", "screen_2"]
     assert all(not m.is_internal for m in result)
@@ -132,9 +125,7 @@ def test_resolve_monitor_mention_unnamed_when_screen_n_fallback():
 
 
 def test_plan_move_rect_shrinks_proportionally_external_to_laptop():
-    # 1920x1080 -> 1536x864 (0.8x on both axes, matching the real
-    # reference-machine ratio) -- a window at 50% width/height of the
-    # source should land at 50% width/height of the target too.
+    # 1920x1080 -> 1536x864: a window at 50% width/height of the source lands at 50% of the target.
     source_work = (0, 0, 1920, 1080)
     target_work = (0, 0, 1536, 864)
     window_rect = (0, 0, 960, 540)  # top-left quadrant of the source
@@ -200,10 +191,7 @@ def test_plan_move_rect_handles_degenerate_zero_extent_target():
 
 
 def test_plan_move_rect_respects_a_nontrivial_work_rect_offset():
-    # Neither monitor on the reference machine has a non-trivial work
-    # rect right now (taskbar auto-hidden -- work_rect == rect), so this
-    # exercises the offset math synthetically: a 48px taskbar reserved
-    # at the top of the target.
+    # Synthetic work rect (a real one equals rect with the taskbar auto-hidden): 48px reserved at top.
     source_work = (0, 0, 1920, 1080)
     target_work = (0, 48, 1536, 864)  # top 48px reserved
     window_rect = (0, 0, 960, 540)  # flush against the source's top-left

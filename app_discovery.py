@@ -1,38 +1,12 @@
 """
-Phase 6: expands apps_registry.APPS at startup by scanning the Start
-Menu's shortcut folders, instead of relying solely on the hand-curated
-table there for every app the user might want to open. Runs once, at
-apps_registry.py's import time -- the result is folded into APPS and
-stays fixed for the rest of the process's life, same as the curated
-entries always have been; "restart Jarvis" is how a newly-installed
-app gets picked up, not anything live (see apps_registry.py's own
-docstring for the fuller rationale, and why the curated entries always
-win on any collision -- this module never touches or overrides them).
+Expands apps_registry.APPS at import from the Start Menu's .lnk shortcuts (fixed for the process's
+life; never overrides a curated entry). Only shortcuts resolving to an existing .exe count, minus
+exes a curated entry already covers. Entries get window_class None (unknowable until the app runs),
+so they match on the owning exe name alone (windows of one exe that need a class or title to tell
+apart must be curated; see actions._matches_app). They have no fast-path seeds and aren't in the
+LLM's app enum: curate one by hand to make it voice-targetable.
 
-Deliberately conservative about what counts as a real app:
-- Only shortcuts (.lnk) whose resolved target is an existing .exe file
-  -- skips links to websites (.url), documents, folders, uninstallers,
-  and anything whose target has since been removed.
-- Skips anything whose target executable is already covered by a
-  curated entry (matched by exe name, not by shortcut name) -- avoids
-  a redundant, differently-keyed duplicate for the same real app (e.g.
-  a "Google Chrome" shortcut targeting chrome.exe when "chrome" is
-  already curated).
-- No window_class is set for a discovered entry (there's no way to
-  know it without the app actually running at least once) -- matches
-  the existing "settings" entry's pattern of window_class=None, which
-  already means "don't check, process name alone is enough". This is
-  a real, accepted gap for Electron apps: a discovered Electron app
-  could get confused with another one the same way chrome/discord/
-  vscode did before they were curated by hand (see actions.py's
-  _matches_app) -- the curated table is exactly the escape hatch for
-  when that actually happens for an app worth the extra precision.
-
-Discovered apps are LLM-fallback only, never added as fast-path
-embedding seeds in intent_matcher.py -- there could be dozens of them,
-and seeding all of them would add real embedding cost at every startup
-for entries most sessions will never say aloud (same reasoning already
-applied to maximize_app there).
+Decisions: docs/decisions/intent-resolution.md
 """
 
 import os
@@ -45,13 +19,8 @@ _START_MENU_DIRS = [
     Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
 ]
 
-# Shortcut *names* (not targets) containing any of these are skipped
-# outright -- cheap to filter before ever touching the COM shortcut
-# resolver, and these are never things worth saying "open X" to anyway.
-# "(x86)"/"x86" specifically: a legacy 32-bit duplicate sitting right
-# alongside the real (64-bit) shortcut for the same app on every
-# machine that has one -- confirmed directly, "Windows PowerShell
-# (x86)" showed up as its own separate discovered entry.
+# Shortcut names (not targets) skipped outright: cheap to filter before the COM resolver. "(x86)"/
+# "x86": a legacy 32-bit duplicate beside the real shortcut (e.g. "Windows PowerShell (x86)").
 _SKIP_NAME_SUBSTRINGS = (
     "uninstall",
     "readme",
@@ -65,21 +34,12 @@ _SKIP_NAME_SUBSTRINGS = (
     "administrative tools",
 )
 
-# Shortcut *folder names* (Start Menu subfolders these live in) that
-# are Windows' own dumping ground for admin/accessibility utilities --
-# confirmed directly: a first pass registered dfrgui, iscsicpl,
-# odbcad32, regedit, msconfig, msinfo32, narrator, magnify, osk and a
-# dozen more, none of which anyone says "open X" for by name. Matched
-# against every folder component between the Start Menu root and the
-# shortcut, not just its immediate parent.
+# Start Menu subfolders that are Windows' admin/accessibility utility dumping ground (regedit,
+# msconfig, narrator, ...); matched against every folder component, not just the parent.
 _SKIP_FOLDER_NAMES = {"administrative tools", "accessibility", "system tools", "startup"}
 
-# A real app's shortcut name is a handful of words; this is a length
-# cap, not a word-count one, to keep the check simple -- confirmed
-# directly: an audio-driver utility's shortcut name ran to over 90
-# characters ("MaxxAudio Pro by Waves Speaker and Microphone Audio
-# Control and Nx 3D Sound"), which would both make a useless voice
-# target and bloat the LLM's app enum for zero benefit.
+# Length cap (a simple check) on shortcut names: some driver utilities run to 90+ characters, a
+# useless voice target.
 _MAX_NAME_LENGTH = 60
 
 
@@ -106,12 +66,9 @@ def _resolve_shortcut_target(shell, lnk_path: Path) -> "str | None":
 
 def discover_apps(curated: dict) -> dict:
     """
-    Returns new APPS-shaped entries for shortcuts found in the Start
-    Menu that aren't already covered by `curated` (matched by target
-    exe name, not by shortcut name). Never overwrites or duplicates a
-    curated entry. Fails closed to an empty dict on any unexpected
-    error -- worst case is "fewer apps auto-discovered this run", never
-    a crash on startup over what's meant to be a convenience layer.
+    New APPS-shaped entries for Start Menu shortcuts not already covered by `curated` (matched by
+    target exe name, not shortcut name); never overwrites a curated entry. Fails closed to {} on any
+    error: a convenience layer must not crash startup.
     """
     try:
         curated_exe_names = {exe.lower() for entry in curated.values() for exe in entry.get("process_names", [])}
@@ -149,10 +106,7 @@ def discover_apps(curated: dict) -> dict:
                     "window_class": None,
                     "launch_command": f'start "" "{target}"',
                 }
-                # First shortcut found for a given exe wins; a later
-                # duplicate (e.g. the same app also has a shortcut in
-                # a per-user folder) is skipped rather than adding a
-                # second, differently-keyed entry for the same exe.
+                # First shortcut per exe wins; a later duplicate doesn't add a second, differently-keyed entry.
                 curated_exe_names.add(exe_name)
 
         return discovered

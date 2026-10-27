@@ -1,9 +1,6 @@
-"""
-Tests for actions.py's pure dispatch/parsing logic -- parse_fast_path_intent
-and dispatch_llm_action's routing. The individual ACTIONS functions
-(focus_or_launch_app etc.) do real window/process/OS work and aren't
-covered here; dispatch_llm_action is tested against a monkeypatched
-ACTIONS table so no real window is touched.
+"""actions.py's pure parsing and dispatch_llm_action routing, against a patched ACTIONS table.
+
+The real ACTIONS functions do OS work and are not covered here.
 """
 
 import pytest
@@ -68,14 +65,12 @@ def test_parse_fast_path_intent_no_param_actions():
 
 
 def test_parse_fast_path_intent_non_compound_label_returns_none():
-    # Meta intents like "disable_listening" have no ":" -- handled
-    # separately in main.py, never routed through here.
+    # Meta intents have no ":" and are handled in main.py, never routed here.
     assert actions.parse_fast_path_intent("disable_listening") is None
 
 
 def test_parse_fast_path_intent_unknown_compound_action_returns_none():
-    # An action prefix this function doesn't recognize (count_app_windows
-    # and friends aren't produced as compound fast-path labels today).
+    # Unrecognized compound prefix (count_app_windows is not a compound fast-path label).
     assert actions.parse_fast_path_intent("count_app_windows:chrome") is None
 
 
@@ -88,11 +83,7 @@ def test_dispatch_llm_action_routes_app_actions(monkeypatch):
 
 
 def test_dispatch_llm_action_routes_focus_or_launch_app_with_hint_text(monkeypatch):
-    # focus_or_launch_app is the one action dispatch_llm_action calls
-    # with two arguments -- the app key, and the raw utterance text as
-    # an optional window-selection hint (see actions.focus_or_launch_app's
-    # hint_text parameter). The `text` argument defaults to "" so every
-    # call site that doesn't have one (or predates this) keeps working.
+    # The one action called with two args: the app key and the utterance as a window hint.
     calls = []
     monkeypatch.setitem(
         actions.ACTIONS, "focus_or_launch_app", lambda app, hint_text: calls.append((app, hint_text)) or "ok"
@@ -150,9 +141,8 @@ def test_dispatch_llm_action_routes_snap_window(monkeypatch):
     assert calls == ["right"]
 
 
-# Actions special-cased in dispatch_llm_action to receive `text` as a
-# free-text hint even though they stay in _NO_PARAM_ACTIONS for
-# parse_fast_path_intent's sake -- see that function's own docstring.
+# Special-cased in dispatch_llm_action to receive `text` as a hint, though they stay in
+# _NO_PARAM_ACTIONS.
 _TEXT_HINT_ACTIONS = (
     "describe_screen",
     "move_to_monitor",
@@ -198,22 +188,15 @@ def test_dispatch_llm_action_defaults_text_hint_actions_to_empty_string(monkeypa
 
 
 def test_dispatch_llm_action_unknown_action_declines_gracefully():
-    # Asserted against the phrase pool rather than one exact substring:
-    # replies are drawn from phrases.py variants now, so pinning a
-    # specific wording here would break on every phrasing tweak while
-    # testing nothing about the actual behaviour (declining, not raising
-    # and not dispatching something unrelated).
+    # Assert against the phrase pool, not one wording, so phrasing tweaks do not break it.
     result = actions.dispatch_llm_action({"action": "delete_everything", "app": "none", "direction": "none", "repo": ""})
     assert result.text in phrases.PHRASES["unknown_action"]
-    # An action key dispatch_llm_action doesn't even recognize is a
-    # real failure to service the request, not a soft "nothing to do".
+    # An unrecognized action key is a real failure, not a soft "nothing to do".
     assert result.status == "failed"
 
 
 def test_dispatch_llm_action_normalizes_a_bare_outcome_return_unchanged(monkeypatch):
-    # A real, already-converted action returns Outcome directly --
-    # dispatch_llm_action must pass it through as-is, not re-wrap it
-    # into Outcome(Outcome(...), "ok").
+    # An already-converted action returns Outcome; dispatch must not re-wrap it.
     monkeypatch.setitem(
         actions.ACTIONS, "maximize_app", lambda app: actions.Outcome("already maximised", "no_effect")
     )
@@ -221,13 +204,7 @@ def test_dispatch_llm_action_normalizes_a_bare_outcome_return_unchanged(monkeypa
     assert result == actions.Outcome("already maximised", "no_effect")
 
 
-# --- _best_fuzzy_repo_match (focus_vscode_repo's fallback) --------------
-#
-# Pure matching logic, kept separate from the real EnumWindows call so
-# it's testable without a window manager (CLAUDE.md's stated test
-# constraint). See fuzzy_match.py's own docstring for why this stays
-# narrowly scoped to real, already-open window titles rather than a
-# general word-repair pass.
+# --- _best_fuzzy_repo_match (focus_vscode_repo's fallback) ---------------
 
 
 def test_fuzzy_repo_match_finds_a_misheard_repo_name():
@@ -258,11 +235,6 @@ def test_fuzzy_repo_match_handles_single_word_repo_names():
 
 
 # --- system_status: topic detection and drive parsing -------------------
-#
-# Pure lexical logic, kept separate from the real psutil calls the same
-# way _best_fuzzy_repo_match is kept separate from the real EnumWindows
-# call -- testable without touching the real battery/memory/disk state
-# this machine happens to have.
 
 
 def test_detect_status_topics_battery_only():
@@ -283,8 +255,7 @@ def test_detect_status_topics_multiple_at_once():
 
 
 def test_detect_status_topics_no_recognized_word_reports_all_three():
-    # A query action erring toward saying more, not less, rather than
-    # guessing wrong or declining outright.
+    # Err toward saying more rather than guessing or declining.
     assert actions._detect_status_topics("how am I doing") == ["battery", "memory", "disk"]
 
 
@@ -387,12 +358,7 @@ _ALL_BRIEFING_GREETINGS = (
 
 @pytest.fixture
 def _isolated_memory(tmp_path, monkeypatch):
-    """
-    Same isolation test_memory.py's own autouse fixture gives every test
-    in that file -- scoped locally here instead of file-wide, since
-    morning_briefing/save_current_layout are the only things in this
-    file that touch memory.json at all.
-    """
+    """Keep memory.json out of the real store; only briefing/layout tests touch memory."""
     monkeypatch.setattr(actions.memory, "MEMORY_PATH", tmp_path / "memory.json")
     monkeypatch.setattr(actions.memory, "_cache", None)
 
@@ -403,10 +369,7 @@ def test_morning_briefing_is_just_a_greeting_with_no_battery_and_no_windows(monk
 
     result = actions.morning_briefing()
 
-    # Real wall-clock hour picks the bucket -- not frozen (see
-    # _time_of_day_bucket's own tests for the boundary logic itself),
-    # so this only asserts a real greeting came back, from whichever
-    # pool the hour this test happens to run in lands on.
+    # The real wall-clock hour picks the bucket, so only assert some greeting came back.
     assert result in _ALL_BRIEFING_GREETINGS
 
 
@@ -454,12 +417,7 @@ def test_morning_briefing_reports_unchanged_when_the_layout_matches_the_last_sna
 
 
 def test_morning_briefing_never_invents_notes_or_preferences(monkeypatch, _isolated_memory):
-    """
-    memory.json also holds "notes" and "preferences" -- nothing in this
-    project writes to either yet (see morning_briefing's own docstring),
-    so this confirms the briefing doesn't quietly start reporting them
-    just because they happen to be non-empty in the store.
-    """
+    """memory.json "notes"/"preferences" must not leak into the briefing just by being non-empty."""
     monkeypatch.setattr(actions.psutil, "sensors_battery", lambda: None)
     monkeypatch.setattr(actions, "_describe_screen_entries", lambda monitor_key: [])
     actions.memory.update("notes", lambda _current: ["something"])
@@ -491,9 +449,7 @@ class _FakeImage:
 
     def save(self, path):
         self.saved_to = path
-        # A real Image.save() would fail on a directory that doesn't
-        # exist -- _save_screenshot's own mkdir(parents=True) is what
-        # this indirectly proves ran first.
+        # A real Image.save() fails on a missing directory; proves mkdir ran first.
         with open(path, "wb") as fh:
             fh.write(b"fake-png-bytes")
 
@@ -537,8 +493,7 @@ _MONITOR = actions.monitors.MonitorInfo(
     device=r"\.\DISPLAY1", key="monitor", is_internal=False, is_primary=True, friendly_name="DELL",
     rect=(0, 0, 1920, 1080), work_rect=(0, 0, 1920, 1032),
 )
-# Physical pixels, deliberately different from the virtualized rects
-# above -- the laptop is at 125%, so its 1536x864 is really 1920x1080.
+# Physical pixels, deliberately unlike the virtualized rects above (laptop at 125%).
 _PHYSICAL = {r"\.\DISPLAY1": (0, 0, 1920, 1080), r"\.\DISPLAY2": (697, 1080, 2617, 2160)}
 
 
@@ -660,9 +615,7 @@ def test_screenshot_window_grabs_exactly_the_window_s_own_rect(monkeypatch):
     assert grabbed == [{"bbox": (10, 20, 300, 400), "all_screens": True}]
 
 
-# --- restart_explorer ----------------------------------------------------
-# Every OS touchpoint is faked: a test run must never take the real
-# taskbar down.
+# --- restart_explorer (every OS touchpoint faked; never take the real taskbar down) ---
 
 
 class _FakeShell:

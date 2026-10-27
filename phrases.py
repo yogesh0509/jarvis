@@ -1,38 +1,11 @@
 """
-Spoken and printed phrasing, as pools of variants rather than fixed
-strings.
+Spoken and printed phrasing as pools of variants, not fixed strings: one canned reply per outcome
+read as robotic. Deliberately plain (no jokes); about 70% of the variants carry "sir". The one
+exception is the boot briefing's time-of-day greeting (briefing_greeting_*, actions.morning_briefing).
+pick() never returns the same variant twice in a row for a key. This is the one file to change for
+wording or tone.
 
-The problem this solves is narrow and specific: actions.py returned one
-hardcoded string per outcome, and the same "Done, sir." was the reply to
-minimize, maximize, play/pause, mute and more. Hearing the identical
-four syllables for five unrelated actions is the single most robotic
-thing about the system -- far more than anything about the voice model
-itself. Every reply also ended in "sir", at 100% density, which reads as
-a template rather than a butler.
-
-Deliberately straight -- no jokes, no commentary on what you're doing.
-The goal is that it stops sounding *generated*, not that it becomes a
-character. Roughly half the variants carry "sir" and the rest don't,
-and where it appears it isn't always trailing; that alone does most of
-the work.
-
-One deliberate exception: the boot-time proactive briefing
-(briefing_greeting_*, see actions.morning_briefing) opens with a
-time-of-day greeting. "No time-of-day asides" was the original rule
-here -- reversed on direct request once "warmer by default" became the
-stated direction for tone generally (see DECISIONS.md's "Voice replies
-and terminal theming" for the full reasoning). This is the one place
-that reversal applies; everywhere else in this file, the original rule
-still holds.
-
-pick() never returns the same variant twice in a row for a given key,
-which matters more than the pool size -- back-to-back repeats are what
-actually gets noticed. Pools are plain tuples and the state is one dict
-of small ints, so this costs nothing measurable.
-
-If a wit dial is ever wanted, this is the one file it would live in:
-add a second pool per key and switch on a module-level level constant.
-Nothing else in the codebase would need to change.
+Decisions: docs/decisions/voice-replies.md
 """
 
 import random
@@ -122,19 +95,16 @@ PHRASES = {
     # --- media / system ---------------------------------------------
     "volume_up": ("Turning it up, sir.", "Up it goes.", "Louder, sir.", "Raising the volume."),
     "volume_down": ("Turning it down, sir.", "Down a little.", "Quieter, sir.", "Bringing it down."),
-    # An exact amount was given ("by 10", "to 30") and applied via
-    # IAudioEndpointVolume -- {percent} is the resulting level, always
-    # spoken back rather than echoing what was asked for, since a
-    # relative step or a clamp at 0/100 can make the two differ.
+    # An exact amount was applied; {percent} is the resulting level, spoken back because a relative
+    # step or a clamp at 0/100 can differ from what was asked.
     "volume_at": (
         "{percent} percent, sir.",
         "Volume's at {percent} percent now.",
         "There you go -- {percent} percent.",
         "{percent} percent.",
     ),
-    # IAudioEndpointVolume couldn't be reached at all (no default
-    # device, or the COM call failed) -- distinct from "no amount was
-    # said", which isn't a failure, just the plain tap path.
+    # The volume endpoint couldn't be reached (no default device or COM failure); distinct from "no
+    # amount said", which just takes the key-tap path.
     "volume_unavailable": (
         "I can't get an exact level right now, sir.",
         "No exact control over the volume right now, sir.",
@@ -327,11 +297,8 @@ PHRASES = {
         "I'll be here, sir.",
         "Closing up.",
     ),
-    # Spoken when a conversation closes itself after the idle timeout,
-    # rather than on a closing phrase. Distinct from "session_close" so
-    # it can say *why* it closed -- and spoken at all because the guide
-    # promises every state change is, and this edge was silent (earcon
-    # only) despite being on the documented state diagram.
+    # Spoken when a session closes itself after the idle timeout; separate from "session_close" so it
+    # can say why.
     "session_timeout": (
         "Quiet for a while, sir -- I'll close up.",
         "Nothing for a few minutes, sir. Closing the conversation.",
@@ -339,10 +306,8 @@ PHRASES = {
     ),
     "pause": ("Going quiet, sir.", "Mic off, sir.", "Standing down."),
     "resume": ("Back online, sir.", "Listening again.", "Back with you, sir."),
-    # "wake up"/"start listening" are ordinary things to say mid-
-    # conversation, and they're seeds for enable_listening -- so they
-    # used to fire a full resume (spoken "Back online, sir.", HUD slammed
-    # to ARMED) when nothing was paused. Acknowledge instead.
+    # "wake up"/"start listening" are ordinary mid-conversation phrases (enable_listening seeds); when
+    # nothing was paused, acknowledge instead of a full resume.
     "already_listening": (
         "Already listening, sir.",
         "I'm right here, sir.",
@@ -369,9 +334,8 @@ PHRASES = {
         "Couldn't get a word out there, sir -- audio output seems to be having trouble.",
         "Something's wrong with the audio output, sir.",
     ),
-    # One-shot boot diagnostic (main.py) -- the mic's software input
-    # level measured high enough to plausibly be clipping speech.
-    # {percent} is the measured level, not a guess.
+    # One-shot boot diagnostic (main.py): the mic input level is high enough to plausibly clip speech;
+    # {percent} is the measured level.
     "input_level_high": (
         "Sir, your microphone input level looks quite high, around {percent} percent -- that can clip speech and come through as garbled words.",
         "Your mic input is sitting around {percent} percent, sir -- worth turning it down a little if I keep mishearing you.",
@@ -455,11 +419,8 @@ PHRASES = {
         "Online, sir -- burning the midnight oil.",
         "Evening, sir. Late one.",
     ),
-    # {summary} is a noun phrase of varying number ("VS Code" / "three
-    # Chrome windows and VS Code") -- every variant below is built
-    # around a verb that doesn't need to agree with it ("got", "is"
-    # only ever following "there's"), on purpose, rather than risking
-    # "{summary} are/is open" picking the wrong one.
+    # {summary} is a noun phrase of varying number, so every variant uses a verb that needn't agree
+    # with it ("got", or "is" only after "there's") rather than risk "{summary} are/is open".
     "briefing_layout_current": (
         "You've got {summary} open, sir.",
         "There's {summary} open right now.",
@@ -511,20 +472,8 @@ PHRASES = {
 
 def pick(key: str, **fmt: object) -> str:
     """
-    A variant for `key`, never the same one twice running. Unknown keys
-    return an empty string rather than raising -- a missing phrase
-    should degrade to silence, not take down the action that was
-    already carried out successfully.
-
-    That silence used to be completely untraceable -- a typo'd key
-    (test_actions_only_references_keys_that_exist and
-    test_main_only_references_keys_that_exist now catch every *known*
-    call site, but not a new one added without a matching pool) made an
-    action that had just genuinely succeeded say nothing at all, with
-    no record anywhere that anything had gone wrong. Noted via hud.note
-    (debug-only, like every other internal aside in this codebase) --
-    not louder than that: the silence itself stays exactly as designed,
-    this only makes it possible to find *why* after the fact.
+    A variant for `key`, never the same one twice running. An unknown key returns "" (a missing phrase
+    degrades to silence instead of failing an action that already succeeded) but is noted via hud.note.
     """
     options = PHRASES.get(key)
     if not options:

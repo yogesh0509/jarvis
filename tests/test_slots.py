@@ -1,8 +1,4 @@
-"""
-Tests for slots.py's pure lexical parsing -- no audio, no COM, no clock,
-just strings in and numbers out. See slots.py's module docstring for why
-this parses the raw transcript rather than adding LLM schema fields.
-"""
+"""Tests for slots.py's pure lexical parsing: strings in, numbers out (no audio, COM or clock)."""
 
 from slots import Amount, parse_amount, parse_duration
 
@@ -27,8 +23,7 @@ def test_absolute_amount_with_at():
 
 
 def test_bare_number_defaults_to_absolute():
-    # No "by"/"to" marker at all -- "volume 30" and "up 10" both read
-    # more naturally as a target than a step in every phrasing tried.
+    # No "by"/"to" marker: "volume 30" and "up 10" read as a target, not a step.
     assert parse_amount("volume 30") == Amount(30, "absolute")
 
 
@@ -41,9 +36,7 @@ def test_hyphenated_compound_tens_and_units():
 
 
 def test_misspelled_forty_is_accepted():
-    # Whisper produces "fourty" often enough in practice to be worth
-    # accepting rather than losing the whole utterance to a spelling
-    # the user never controlled -- see slots.py's _TENS comment.
+    # Whisper often emits "fourty"; accept it rather than lose the utterance.
     assert parse_amount("set volume to fourty") == Amount(40, "absolute")
 
 
@@ -205,6 +198,5 @@ def test_extract_reminder_label_is_case_insensitive_for_the_marker():
 
 
 def test_extract_reminder_label_prefers_to_over_about_when_both_present():
-    # "to" is checked first -- matches the natural "in X to Y" order
-    # this project's own phrasing and the plan it was built from use.
+    # "to" is checked first, matching the natural "in X to Y" order.
     assert extract_reminder_label("remind me to think about dinner") == "think about dinner"

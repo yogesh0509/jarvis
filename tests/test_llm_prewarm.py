@@ -1,11 +1,7 @@
-"""
-Tests for llm_intent's background-prewarm machinery (prewarm(),
-prewarm_state(), call_count(), the _lock serializing it against
-infer()) -- deliberately does not import or construct a real
-Llama/GGUF model, same strategy as test_llm_intent.py: _get_llm is
-monkeypatched to a hand-rolled fake, exploiting the fact that the real
-`from llama_cpp import Llama` import lives inside _get_llm's body and
-is never reached here.
+"""llm_intent prewarm/KV-cache machinery.
+
+_get_llm is monkeypatched to a fake; the real `from llama_cpp import Llama`
+lives inside _get_llm and is never reached.
 """
 
 import threading
@@ -20,13 +16,7 @@ import llm_intent
 
 @pytest.fixture(autouse=True)
 def _reset_llm_intent_state():
-    """
-    llm_intent's _llm/_grammar/_call_count/_prewarm_state are module-level
-    globals, so they'd otherwise leak between tests (and between this
-    file and test_llm_intent.py, which imports the same module) --
-    unload() already resets exactly this set, so it doubles as the
-    fixture's reset call.
-    """
+    """Module globals would leak between tests; unload() resets exactly that set."""
     llm_intent.unload()
     yield
     llm_intent.unload()
@@ -34,18 +24,12 @@ def _reset_llm_intent_state():
 
 @pytest.fixture(autouse=True)
 def _isolate_kv_cache_path(tmp_path, monkeypatch):
-    """
-    KV_CACHE_PATH defaults to a real path under this project's own
-    logs/ directory -- every test in this file (existing ones included,
-    once _FakeLlama grows save_state/load_state below) must be
-    physically unable to write there, not merely unlikely to by
-    accident of what methods a fake happens to define.
-    """
+    """Every test must be physically unable to write the real logs/ cache."""
     monkeypatch.setattr(llm_intent, "KV_CACHE_PATH", tmp_path / "llm_kv_cache.pkl")
 
 
 def _fake_llama_state(n_tokens=4) -> LlamaState:
-    """A minimal but real LlamaState -- lightweight to construct, no native backend or model weights touched."""
+    """A real but minimal LlamaState; no native backend or weights."""
     return LlamaState(
         input_ids=np.arange(n_tokens, dtype=np.int32),
         scores=np.zeros((1, 8), dtype=np.float32),
@@ -57,17 +41,10 @@ def _fake_llama_state(n_tokens=4) -> LlamaState:
 
 
 class _FakeLlama:
-    """
-    Stands in for a real Llama object: records every call and returns a
-    canned, schema-valid JSON string. `on_call` (if given) runs before
-    returning, so a test can block/raise/count from inside a call.
+    """Fake Llama: records calls, returns canned schema-valid JSON.
 
-    save_state/load_state are real enough to exercise
-    _save_kv_cache/_load_kv_cache's own logic (pickling, unpickling,
-    calling back into this object) without a real GGUF model anywhere
-    in the loop -- load_state just records what it was handed, so a
-    test can assert on it directly instead of inferring success from
-    timing the way the real spike (tools/_spike_kv_cache.py) had to.
+    `on_call` runs before returning so a test can block/raise from inside a call.
+    load_state records its argument so tests assert on it instead of timing.
     """
 
     def __init__(
@@ -123,8 +100,7 @@ def test_prewarm_does_not_propagate_and_marks_failed(monkeypatch):
     fake = _FakeLlama(on_call=_boom)
     monkeypatch.setattr(llm_intent, "_get_llm", lambda: fake)
 
-    # Must not raise -- this is meant to run on a daemon thread with
-    # nothing to catch an escaping exception.
+    # Must not raise: prewarm runs on a daemon thread with nothing to catch it.
     assert llm_intent.prewarm() is False
     assert llm_intent.prewarm_state() == "failed"
 
@@ -136,8 +112,7 @@ def test_infer_works_normally_after_a_failed_prewarm(monkeypatch):
     monkeypatch.setattr(llm_intent, "_get_llm", lambda: _FakeLlama(on_call=_boom))
     assert llm_intent.prewarm() is False
 
-    # A fresh, working fake for the real call -- prewarm failing must
-    # not have left anything in a state that blocks infer() afterward.
+    # Fresh working fake: a failed prewarm must not block infer() afterward.
     monkeypatch.setattr(llm_intent, "_get_llm", lambda: _FakeLlama())
     result = llm_intent.infer("open chrome")
     assert result["action"] == "focus_or_launch_app"
@@ -165,14 +140,9 @@ def test_unload_resets_call_count_and_prewarm_state(monkeypatch):
 
 
 def test_prewarm_and_infer_are_mutually_exclusive(monkeypatch):
-    """
-    The core safety property _lock exists for: prewarm() and infer()
-    must never be inside the same Llama call at once. Sequenced with
-    two threading.Events rather than sleeps, so this can't pass by luck
-    on a slow machine -- the only sleep here is a short one used purely
-    to give a would-be bug a chance to manifest, in the direction that
-    only produces a false pass under extreme scheduler delay, never a
-    false failure.
+    """prewarm() and infer() must never be inside the same Llama call at once.
+
+    Sequenced with Events, not sleeps; the one short sleep can only cause a false pass.
     """
     order = []
     calls = []
@@ -210,12 +180,7 @@ def test_prewarm_and_infer_are_mutually_exclusive(monkeypatch):
 
 
 def test_unload_during_inflight_prewarm_does_not_crash(monkeypatch):
-    """
-    unload() deliberately doesn't take _lock (see its docstring) -- this
-    proves the accepted edge case is actually harmless: an unload()
-    landing mid-prewarm doesn't raise on either side, and the in-flight
-    prewarm still runs to completion against the object it already had.
-    """
+    """unload() deliberately skips _lock; a mid-prewarm unload must raise nowhere."""
     entered = threading.Event()
     proceed = threading.Event()
     errors = []
@@ -247,15 +212,7 @@ def test_unload_during_inflight_prewarm_does_not_crash(monkeypatch):
     assert errors == []
 
 
-# --- persisted KV cache (tools/_spike_kv_cache.py) ----------------------
-#
-# Confirmed live, against the real model: loading a saved state on a
-# fresh Llama() instance turned a ~20s cold call into ~0.1-0.3s, correct
-# both with the state's exact original date/time and one 47 minutes
-# stale. These test the logic (fingerprinting, slimming, save/load,
-# and prewarm()'s own branching between them) without needing that real
-# model in the loop -- _FakeLlama's save_state/load_state are real
-# enough to exercise the actual pickle round-trip.
+# --- persisted KV cache ---------------------------------------------------
 
 
 def test_prompt_template_fingerprint_is_deterministic():
@@ -301,10 +258,7 @@ def test_load_kv_cache_rejects_a_stale_template_fingerprint(monkeypatch):
     fake = _FakeLlama()
     llm_intent._save_kv_cache(fake)
 
-    # Simulate SYSTEM_PROMPT_TEMPLATE having changed since the cache was
-    # written -- the one scenario the real spike never tested, and the
-    # one this project's own "never trust a single layer" habit says
-    # not to just assume is safe.
+    # Simulate SYSTEM_PROMPT_TEMPLATE having changed since the cache was written.
     monkeypatch.setattr(llm_intent, "SYSTEM_PROMPT_TEMPLATE", llm_intent.SYSTEM_PROMPT_TEMPLATE + " edited")
 
     assert llm_intent._load_kv_cache(fake) is False
@@ -351,13 +305,7 @@ def test_prewarm_loads_the_cache_instead_of_running_inference_when_one_exists(mo
 
 
 def test_prewarm_from_cache_reports_call_count_as_already_warm(monkeypatch):
-    """
-    main.py's llm_cold field (call_count() == 0 right before a call) is
-    what a real dispatch after this checks -- loading from cache must
-    leave that check reporting "not cold" the same as a real prewarm
-    inference would have, or every session's first real fallback would
-    be mislabeled cold in the log despite genuinely not paying that cost.
-    """
+    """call_count() == 0 drives main.py's llm_cold; a cache load must not report cold."""
     fake = _FakeLlama()
     monkeypatch.setattr(llm_intent, "_get_llm", lambda: fake)
     llm_intent.prewarm()

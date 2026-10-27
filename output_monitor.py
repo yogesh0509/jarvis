@@ -1,53 +1,10 @@
-"""
-Detects when the system's default audio output is actually producing
-sound -- Spotify, a video, a notification chime, anything rendering
-through the speakers, not just Jarvis's own voice.
+"""Detects whether the default audio output is producing sound (any app, including Jarvis's own voice).
 
-tts.py's is_speaking() already solves this for Jarvis's own TTS
-specifically (a counted flag, incremented/decremented around each
-speak() call). It cannot cover anything else: Spotify's own audio has no
-hook into this process at all. Confirmed live as a real problem, not a
-theoretical one -- a session opened (the wake word almost certainly
-false-triggering on loud music; see main.py's `wake_triggered` log line,
-added after this exact incident) with no "hey jarvis" anywhere in the
-transcript, and several chunks of the song that followed embedded close
-enough to real seed phrases (volume_down/up) to actually dispatch,
-peak=1.0 on nearly every one of them.
-
-The only way to know "is *anything* coming out of the speakers right
-now" without a hook into every app that might be playing something is to
-ask Windows what the default render endpoint is actually doing --
-IAudioMeterInformation, the same Core Audio API already used elsewhere
-in this codebase (virtual_desktop.py, monitors.py) for exactly this kind
-of "ask Windows directly" question. It reports the endpoint's peak
-level after the system volume is applied, which is what actually matters
-here: audio rendered at 0% volume can't leak into a mic regardless of
-what any app thinks it's playing.
-
-This is *not* acoustic echo cancellation. It doesn't try to subtract the
-speaker signal from the mic signal, isolate a real voice speaking over
-music, or handle the case of someone deliberately talking over the
-music through push-to-talk (which this deliberately does not touch --
-see main.py's listener_loop). It only answers one binary question:
-"is the render endpoint at or above its idle floor". While that's true,
-main.py stops feeding chunks into wake-word detection and session
-dispatch entirely, the same way it already stops for is_speaking(). The
-trade-off this accepts: "hey jarvis" (hands-free) will not fire while
-system audio is playing. Push-to-talk still does, always -- so voice
-control of the very thing that's playing (`pause the music`) is one
-Right Ctrl press away, never blocked.
-
-Worth knowing when reading a trace: this endpoint-level meter sees
-Jarvis's *own* voice too (boot announcement, every spoken reply) exactly
-as it would see Spotify -- it has no way to tell them apart, since both
-are just audio hitting the same render endpoint. That overlap with
-is_speaking() is harmless (both gates would independently hold at once,
-main.py's combined skip condition doesn't care how many of its
-conditions are true) and expected, not a bug -- confirmed directly while
-verifying this module: a short-lived engage/disengage cycle that looked
-at first like a mysterious ~2.5s dropout in a test tone turned out to be
-the boot announcement's own speech, correctly detected, coincidentally
-overlapping with when the real test tone was about to start.
+Reads IAudioMeterInformation's peak on the default render endpoint, post system volume, so
+muted output never counts. main.py's output gate holds wake-word detection and session dispatch
+only while this says playing AND echo_canceller.coverage() isn't `covering`. Push-to-talk is
+exempt. The meter also sees Jarvis's own TTS; overlap with tts.is_speaking() is harmless.
+Decisions: docs/decisions/system-output-aec.md
 """
 
 import threading
@@ -110,37 +67,17 @@ class IMMDeviceEnumerator(IUnknown):
     ]
 
 
-# Provisional, like VAD_SPEECH_THRESHOLD/WAKE_THRESHOLD elsewhere in this
-# codebase -- a reasonable starting point, not a measured value. Peak is
-# reported post-volume, so silent or near-silent output (system muted, or
-# turned down far enough it couldn't leak into a mic anyway) never trips
-# this regardless of what any app thinks it's doing.
+# Provisional, not measured. Peak is post-volume, so muted/near-silent output never trips it.
 PEAK_THRESHOLD = 0.01
 POLL_SECONDS = 0.05
-# Debounced independently in each direction, same reasoning as
-# SPEECH_ONSET_FRAMES/SESSION_IDLE_TIMEOUT_FRAMES in main.py: a single
-# stray poll shouldn't flip either way. Asymmetric on purpose --
-# engaging fast matters (catch loud audio before it can false-trigger a
-# wake word), releasing slow matters more (bridge an ordinary quiet beat
-# or the gap between songs without flapping the gate open and shut every
-# few seconds).
+# Debounced per direction, asymmetric on purpose: engage fast (catch loud audio before it
+# false-triggers), release slow (bridge a quiet beat or song gap without flapping).
 ON_SECONDS = 0.15
 OFF_SECONDS = 1.0
 
 class EdgeDebouncer:
-    """
-    Turns a noisy per-poll peak reading into a debounced boolean.
-
-    Module-level, not nested in _poll_loop, precisely so this is
-    testable without COM or a background thread at all -- same reasoning
-    as main.py's _status_line/_should_reject_transcript: this is the one
-    piece of this module with actual decision logic in it, everything
-    else is COM plumbing around it.
-
-    Requires `on_polls` consecutive above-threshold readings before
-    flipping to "playing", and `off_polls` consecutive at-or-below
-    readings before flipping back -- see ON_SECONDS/OFF_SECONDS for why
-    those two are deliberately different sizes.
+    """Debounces per-poll peak readings: `on_polls` consecutive above-threshold readings flip to
+    playing, `off_polls` consecutive at-or-below flip back. COM-free so it is testable.
     """
 
     def __init__(self, on_polls: int, off_polls: int):
@@ -194,11 +131,7 @@ def _make_meter():
 
 
 def _poll_loop() -> None:
-    # This thread's own COM apartment -- never shared with the caller
-    # thread (is_output_playing() only ever touches the plain bool
-    # above), so no thread-local dance like virtual_desktop.py's
-    # _get_manager needs: there is exactly one thread that ever calls
-    # into COM here, for this module's entire life.
+    # This thread's own COM apartment; the only thread that ever calls into COM here.
     comtypes.CoInitialize()
     meter = None
     gate = EdgeDebouncer(
@@ -213,16 +146,8 @@ def _poll_loop() -> None:
             peak = meter.GetPeakValue()
             _set_playing(gate.update(peak, PEAK_THRESHOLD))
         except Exception:
-            # The default render device can legitimately go away
-            # mid-poll (unplugged headphones, a driver hiccup, a device
-            # switch) -- rebuilding next iteration is cheap and this
-            # must never take the polling thread down, the same
-            # reasoning as every audio callback elsewhere in this
-            # codebase. Failing to "not playing" here, not "playing":
-            # a broken meter should make Jarvis merely as deaf-to-
-            # output-state as before this module existed, never
-            # actually deaf to the user by refusing to process real
-            # speech.
+            # The device can vanish mid-poll; rebuild next iteration and never kill this thread.
+            # Deliberately fails to "not playing": a broken meter must not deafen the listener.
             meter = None
             gate.above_run = 0
             gate.playing = False

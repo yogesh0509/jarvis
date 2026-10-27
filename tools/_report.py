@@ -1,30 +1,15 @@
 """
-Hand-run reader over logs/session.jsonl -- run by hand after a stretch
-of real use, same precedent as _bench_llm.py and seed_promotion.py:
-not part of the live pipeline, not wired into jarvisctl.py (that socket
-has a 3s client read timeout; this is analysis, not control, and reads
-the whole log file which can take longer than that on a long-running
-install).
+Hand-run reader over logs/session.jsonl, for use after a stretch of real use. Analysis, not
+control, so it is not on jarvisctl's socket (3s client timeout; this reads the whole log).
 
-Answers exactly the questions this project's own decision log says are
-blocked on data, not a guess:
+Three questions that were blocked on data:
+1. Clipping: does Whisper's confidence track input peak / clipped_fraction?
+2. Would TRANSCRIPT_GATE_ENFORCED reject real commands? (would-reject events vs real dispatches)
+3. What do real wake triggers score, against WAKE_THRESHOLD?
+Sections 4-6: LLM cold/warm latency, time deaf to system output, dispatch outcomes.
+Every section degrades gracefully on fields missing from older log lines.
 
-- TRANSCRIPT_GATE_ENFORCED (main.py) is off because, at the sample size
-  when it was written, no single avg_logprob threshold separated
-  confirmed noise from a real, frequently-used command. Section 2 below
-  is that exact check, re-run against however much log has accumulated
-  since.
-- WAKE_THRESHOLD was tuned, per its own comment, without ever having a
-  record of what a real wake trigger actually scores. Section 3 is that
-  record.
-- The clipping diagnosis this project's DECISIONS.md records (a mic
-  sitting at 100%, producing confident-but-wrong transcripts) was found
-  by hand, once, from a snapshot of this same file. Section 1
-  reproduces that analysis as a repeatable check, not a one-off.
-
-Every section degrades gracefully on missing fields -- clipped_fraction
-and status, in particular, don't exist on log lines written before the
-code that adds them did, and a long-running log will always have a mix.
+Decisions: docs/decisions/observability.md, transcription.md, audio-reliability.md
 """
 
 import json
@@ -49,7 +34,7 @@ def _load_events(path: Path) -> "list[dict]":
                 try:
                     events.append(json.loads(line))
                 except json.JSONDecodeError:
-                    continue  # a torn last line from a crash mid-write -- skip, don't abort the whole report
+                    continue  # torn last line from a crash mid-write
     except FileNotFoundError:
         pass
     return events
@@ -96,24 +81,10 @@ def report_clipping(events: "list[dict]") -> None:
 
 def report_transcript_gate(events: "list[dict]") -> None:
     """
-    A single resolved instance of a would-reject candidate's exact text
-    is NOT itself proof the gate would reject a real command --
-    checked directly against this exact log, not assumed: "oh" and
-    "mobile key" both show up "resolved to a real action" (via_llm=True,
-    a plausible-looking action attached), but that resolution is itself
-    the LLM hallucinating a confident action from noise -- precisely
-    the failure mode this gate exists to catch, not a counter-example
-    to it. A `resolved` event records "the LLM produced *something*",
-    never "the user actually meant this."
-
-    The one thing this log genuinely can distinguish: the SAME text
-    resolving to the SAME action *more than once*. A one-off hallucination
-    landing on a plausible action by chance is far less likely to repeat
-    identically than a real, recurring phrasing is. That repetition,
-    not mere presence in a `resolved` event, is the real counter-evidence
-    to look for -- and it's exactly how DECISIONS.md's own prior manual
-    finding ("how many files", asked repeatedly) was actually reasoned
-    about, not a new standard invented for this tool.
+    A single resolved instance of a would-reject text is NOT counter-evidence: the LLM can
+    hallucinate a confident action from noise. Only the SAME text resolving to the SAME action
+    MORE THAN ONCE counts, and even that is not proof of intent; the reader judges.
+    See docs/decisions/observability.md
     """
     print("\n=== 2. Pre-LLM gate: would-reject vs. real dispatches (TRANSCRIPT_GATE_ENFORCED) ===")
     would_reject = [e for e in events if e.get("kind") == "transcript_would_reject"]
@@ -121,10 +92,7 @@ def report_transcript_gate(events: "list[dict]") -> None:
         print("  no transcript_would_reject events logged yet (gate has never had a candidate to flag)")
         return
 
-    # action(s) seen for each exact text, across every resolution ever
-    # logged for it (fast-path or LLM) -- a text that always resolves
-    # to the same action, more than once, is doing something a single
-    # noise-hallucination is unlikely to do by chance.
+    # Actions seen per exact text across every logged resolution (fast-path or LLM).
     actions_by_text = defaultdict(Counter)
     for e in events:
         if e.get("kind") == "resolved" and isinstance(e.get("parsed"), dict):
@@ -197,12 +165,7 @@ def report_llm_latency(events: "list[dict]") -> None:
 
 
 def report_deaf_time(events: "list[dict]") -> None:
-    """
-    Deaf time is the *gated* part of each playback stretch. Before echo
-    cancellation that was all of it (and older log lines only carry
-    `seconds`, so they count in full); with echo_canceller.py covering,
-    `gated_seconds` is just the convergence blip at the start of a song.
-    """
+    """Deaf time is each playback stretch's `gated_seconds` (older log lines: all of `seconds`)."""
     print("\n=== 5. Time spent deaf to system output (output gate) ===")
     stopped = [e for e in events if e.get("kind") == "output_playing_stopped" and isinstance(e.get("seconds"), (int, float))]
     if not stopped:
@@ -220,7 +183,7 @@ def report_deaf_time(events: "list[dict]") -> None:
     if span > 0:
         print(f"  {total_deaf / span:.1%} of the {span / 3600:.1f}h this log spans")
 
-    # Echo cancellation's side of it -- only present once it shipped.
+    # Echo cancellation's side -- only present in newer logs.
     over_audio = [
         e for e in events
         if e.get("kind") == "wake_triggered" and e.get("output_playing") and isinstance(e.get("score"), (int, float))
@@ -238,12 +201,7 @@ def report_deaf_time(events: "list[dict]") -> None:
 
 
 def report_dispatch_outcomes(events: "list[dict]") -> None:
-    """
-    Not in the original plan for this tool -- added because Phase 1's
-    actions.Outcome work means every "outcome" event now carries a real
-    status field, and "how often do dispatches actually fail" is
-    exactly the question that field exists to answer.
-    """
+    """Per-status counts and per-stage timings from "outcome" events (actions.Outcome status)."""
     print("\n=== 6. Dispatch outcomes (actions.Outcome status, bonus section) ===")
     outcomes = [e for e in events if e.get("kind") == "outcome" and e.get("status") is not None]
     if not outcomes:

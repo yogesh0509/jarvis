@@ -1,20 +1,7 @@
 """
-Tests for jarvisctl.py's side of the control-socket handshake.
-
-Specifically the one that bit: `jarvis quit` used to report failure on a
-completely successful quit. The client reads until EOF on a socket built
-with `timeout=3`, and that timeout governs every `recv()`, not just the
-connect -- while main.py used to send its reply and then run the whole
-goodbye (a blocking spin-down earcon, Piper synthesis and playback, then
-llm_intent.unload()) *inside* the connection's `with` block. EOF
-therefore arrived late, the second recv() timed out, `socket.timeout`
-surfaced as an `OSError`, and the client printed "Can't reach jarvis --
-is it running?" and exited 1 -- throwing away the "powering down, sir"
-it had already received. Sitting right on the 3s boundary is what made
-it intermittent, and intermittent is what made it hard to attribute.
-
-Driven against a mock server on an ephemeral port rather than the real
-one, so these never collide with a Jarvis actually running on 47123.
+Tests for jarvisctl.py's side of the control-socket handshake: reply-then-EOF must
+not time the client out (docs/decisions/control-lifecycle.md). Mock server on an
+ephemeral port, never the real 47123.
 """
 
 import socket
@@ -25,10 +12,7 @@ import jarvisctl
 
 
 def _serve_once(handler):
-    """
-    One-shot control server on an ephemeral port. Returns the port and
-    the thread, which the caller joins.
-    """
+    """One-shot control server on an ephemeral port. Returns (port, thread); caller joins."""
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.bind(("127.0.0.1", 0))
     server.listen(1)
@@ -59,9 +43,7 @@ def _run_client(monkeypatch, capsys, port, *args):
 
 
 def test_quit_succeeds_when_the_server_closes_before_announcing(monkeypatch, capsys):
-    # main.py's fixed shape: reply, let the connection close, and only
-    # then spend several seconds saying goodbye. The client should be
-    # done and gone well before that work would have finished.
+    # main.py's shape: reply, close the connection, only then say goodbye.
     announced = threading.Event()
 
     def handler(conn):
@@ -87,18 +69,14 @@ def test_quit_succeeds_when_the_server_closes_before_announcing(monkeypatch, cap
 
 
 def test_holding_the_connection_open_past_the_timeout_is_what_used_to_fail(monkeypatch, capsys):
-    # The old shape, pinned so the reason the fix matters stays legible:
-    # the reply is sent, but EOF is withheld past the client's own 3s
-    # deadline, and the already-received reply is discarded.
-    #
-    # The slowest test in the suite (~4s), unavoidably -- the whole point
-    # is to outlast that deadline. Worth it: this is the bug's actual
-    # mechanism, and without it the fix reads as an arbitrary reordering.
+    # The old shape: reply sent, EOF withheld past the client's deadline, reply discarded.
+    monkeypatch.setattr(jarvisctl, "SOCKET_TIMEOUT_SECONDS", 0.5)
+
     def handler(conn):
         with conn:
             conn.recv(64)
             conn.sendall(b"powering down, sir")
-            time.sleep(4.0)  # the goodbye, still inside `with conn:`
+            time.sleep(1.5)  # the goodbye, still inside `with conn:`
 
     port, thread = _serve_once(handler)
     code, out = _run_client(monkeypatch, capsys, port, "quit")
@@ -149,10 +127,7 @@ def test_an_unknown_command_never_reaches_the_socket(monkeypatch, capsys):
 
 
 def test_quit_silent_reaches_the_server_as_one_command(monkeypatch, capsys):
-    # The sleep-triggered task's whole purpose: skip the spoken goodbye
-    # so the teardown finishes before Windows suspends the audio stack,
-    # rather than straddling the suspend and closing streams onto a
-    # driver that is reinitialising on the other side.
+    # The sleep task skips the goodbye so teardown finishes before Windows suspends audio.
     received = []
 
     def handler(conn):
@@ -188,9 +163,7 @@ def test_a_bare_quit_still_gets_the_goodbye(monkeypatch, capsys):
 
 
 def test_an_unknown_quit_argument_never_reaches_the_socket(monkeypatch, capsys):
-    # Same client-side validation the other arguments get: the server
-    # matches "quit silent" exactly, so a typo must not arrive as
-    # something it half-recognises.
+    # Validated client-side: the server matches "quit silent" exactly.
     code, out = _run_client(monkeypatch, capsys, 1, "quit", "quietly")
     assert code == 1
     assert "Usage:" in out

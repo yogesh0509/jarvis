@@ -1,24 +1,9 @@
-"""
-A small, locked, persisted key-value store -- the one place this
-project's assistant-facing features (timers, notes, preferences, last
-window layout) keep state that needs to survive a restart.
+"""A locked, persisted key-value store (logs/memory.json) for state that must survive a restart.
 
-Lives at logs/memory.json, alongside this project's other gitignored,
-locally-regenerable runtime state (learned_seeds.json,
-seed_promotion_state.json, llm_kv_cache.pkl) -- not a model file, not a
-log line, but the same category of "derived, safe to delete,
-regenerates itself" (a missing or corrupt file just means starting from
-an empty memory, never a crash).
-
-Why a shared module rather than each feature reading/writing its own
-file directly: timers fire from their own background thread
-(timers.py) while a voice command mutating a *different* key (a note,
-say) can run on the listener thread at the same moment. A naive
-"read the whole file, modify one key, write the whole file back"
-pattern -- done independently by two callers -- loses whichever write
-lands first. This keeps one in-memory copy behind one lock and writes
-through on every mutation, so two callers touching different keys at
-the same moment can never clobber each other.
+Timers fire from their own thread while a voice command mutates another key, so one in-memory copy
+sits behind one lock and writes through on every mutation (read-modify-write by two callers would
+lose a write). A missing or corrupt file means an empty memory, never a crash.
+Decisions: docs/decisions/control-lifecycle.md
 """
 
 import copy
@@ -29,11 +14,7 @@ from typing import Any, Callable
 
 MEMORY_PATH = Path(__file__).parent / "logs" / "memory.json"
 
-# Every key this project's features currently use, present from the
-# start so a caller can always do memory.get("timers") and get a real
-# (empty) value back rather than needing its own "or []" on every call
-# site. Add a key here when a new feature needs one -- see timers.py
-# and main.py's proactive-briefing code for the two current consumers.
+# Every key in use, so memory.get("timers") always returns a real (empty) value. Add new keys here.
 _DEFAULTS = {
     "timers": [],
     "notes": [],
@@ -53,10 +34,7 @@ def _load_from_disk() -> dict:
             return dict(_DEFAULTS)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return dict(_DEFAULTS)
-    # Merged over the defaults, not replaced by the file wholesale --
-    # a key added to _DEFAULTS after some existing memory.json was
-    # already written must still come back present, not KeyError the
-    # first feature that reads it on an upgraded install.
+    # Merge over the defaults so a key added later is present in an older file.
     merged = dict(_DEFAULTS)
     merged.update(data)
     return merged
@@ -67,9 +45,7 @@ def _save_to_disk(data: dict) -> None:
     tmp_path = MEMORY_PATH.with_suffix(".json.tmp")
     with open(tmp_path, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2, default=str)
-    # Atomic on the same filesystem (Windows included, since Python
-    # 3.3) -- a crash mid-write leaves the old file or nothing, never a
-    # half-written one that the next load would fail to parse.
+    # Atomic replace: a crash mid-write leaves the old file, never a half-written one.
     tmp_path.replace(MEMORY_PATH)
 
 
@@ -80,13 +56,7 @@ def _ensure_loaded() -> None:
 
 
 def get(key: str, default: Any = None) -> Any:
-    """
-    A deep copy of the current value for `key` -- never the live
-    object -- so a caller mutating what it got back (appending to a
-    list, say) can't silently corrupt the in-memory cache without going
-    through update() below, which is the only path that actually
-    persists a change.
-    """
+    """A deep copy of the value for `key`; mutating it never reaches the cache (use update())."""
     with _lock:
         _ensure_loaded()
         value = _cache.get(key, default)
@@ -94,18 +64,10 @@ def get(key: str, default: Any = None) -> Any:
 
 
 def update(key: str, mutator: Callable[[Any], Any]) -> Any:
-    """
-    Reads the current value for `key`, applies `mutator` to it, stores
-    and persists the result, all under one lock acquisition -- the
-    read-modify-write is atomic with respect to every other caller of
-    get()/update(), which is what actually prevents the lost-write race
-    this module's docstring describes. Returns the new value.
+    """Atomically applies `mutator(current)` to `key`, persists, and returns the new value.
 
-    `mutator` receives the current value (already the stored default if
-    the key was never set) and returns the new one -- e.g.
-    `memory.update("timers", lambda current: current + [new_timer])`
-    rather than a caller doing its own get()-then-update() pair, which
-    would reopen exactly the race window a single update() call closes.
+    Use e.g. `memory.update("timers", lambda cur: cur + [t])`, never a get()-then-update() pair,
+    which reopens the lost-write race.
     """
     with _lock:
         _ensure_loaded()

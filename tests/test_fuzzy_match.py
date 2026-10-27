@@ -1,10 +1,7 @@
 """
-Tests for fuzzy_match.py's pure difflib-based scoring -- no audio, no
-window manager, no COM. See that module's own docstring for why its
-scope stopped at "generic scoring primitive" rather than a
-whole-transcript word-repair pass: the broader idea was tested against
-real English words and failed (ordinary words scored higher against
-unrelated vocabulary than the real target correction did).
+Tests for fuzzy_match.py's pure difflib scoring (no audio, window manager or COM).
+Scope is deliberately a scoring primitive, not whole-transcript repair
+(docs/decisions/transcription.md).
 """
 
 from fuzzy_match import best_match, ngrams

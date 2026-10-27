@@ -1,9 +1,6 @@
 """
-Light integration coverage for the fast embedding-matcher path -- uses
-the real local BGE model (fully local, no network, loads in a couple
-seconds), same as the module's own __main__ self-test. Not mocked,
-because the whole point of this path is the actual embedding
-similarity behavior, not just the plumbing around it.
+Light integration coverage for the fast embedding-matcher path, using the real
+local BGE model (not mocked: the embedding behavior is the point).
 """
 
 import pytest
@@ -50,19 +47,13 @@ def test_known_phrases_match_expected_intent(matcher, phrase, expected_intent):
     assert result.intent == expected_intent
 
 
-def test_unrelated_phrase_does_not_match():
-    matcher_ = IntentMatcher()
-    result = matcher_.match("what's the weather like today")
+def test_unrelated_phrase_does_not_match(matcher):
+    result = matcher.match("what's the weather like today")
     assert result.intent is None
 
 
-def test_desktop_number_phrase_still_false_positives_on_next_desktop():
-    # Documents the known limitation main.py's number-guard exists to
-    # catch (see main.py's _has_number check on the resolved action) --
-    # if the embedding matcher ever stops false-positiving on this, the
-    # guard becomes dead code but harmless; if this test starts failing
-    # because the match *changed* to something else, that's worth a look.
-    matcher_ = IntentMatcher()
-    result = matcher_.match("switch to desktop 2")
+def test_desktop_number_phrase_still_false_positives_on_next_desktop(matcher):
+    # Documents the known false positive main.py's number guard catches; if the match changes, look.
+    result = matcher.match("switch to desktop 2")
     assert result.intent == "switch_desktop:next"
     assert result.score >= 0.80

@@ -1,8 +1,6 @@
 """
-Tests for output_monitor.EdgeDebouncer -- the one piece of decision
-logic in output_monitor.py, kept COM-free and testable in isolation for
-exactly the reason its own docstring gives. No audio device, no COM, no
-background thread -- just a state machine fed synthetic peak sequences.
+Tests for output_monitor.EdgeDebouncer, the COM-free decision logic: a state
+machine fed synthetic peak sequences, no device, COM or thread.
 """
 
 from output_monitor import EdgeDebouncer
@@ -11,8 +9,7 @@ THRESHOLD = 0.01
 
 
 def test_a_single_loud_poll_does_not_immediately_declare_playing():
-    # Same reasoning as main.py's SPEECH_ONSET_FRAMES: one reading is
-    # not evidence, real output sustains across polls.
+    # One reading is not evidence; real output sustains across polls.
     gate = EdgeDebouncer(on_polls=3, off_polls=20)
     assert gate.update(1.0, THRESHOLD) is False
 
@@ -82,10 +79,8 @@ def test_on_and_off_poll_counts_are_never_zero():
 
 
 def test_the_release_debounce_outlasts_the_engage_debounce():
-    # The asymmetry is the point -- see output_monitor.py's own comment:
-    # engaging fast matters (catch loud audio before it can false-
-    # trigger a wake word), releasing slow matters more (bridge an
-    # ordinary quiet beat without flapping).
+    # Asymmetric on purpose: engage fast (before loud audio false-triggers the wake word),
+    # release slow (bridge a quiet beat without flapping).
     import output_monitor
 
     assert output_monitor.OFF_SECONDS > output_monitor.ON_SECONDS

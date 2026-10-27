@@ -1,16 +1,11 @@
-"""
-Command-line control for the running jarvis main.py instance --
-talks to its local control server (localhost only, fixed port) so
-there's no tray icon or GUI needed to check status, pause/resume,
-quit, or basic usage stats.
+"""Command-line client for the running jarvis instance's local control server (127.0.0.1:47123).
 
 Usage (from D:\\jarvis):
-    .venv\\Scripts\\python.exe jarvisctl.py status
-    .venv\\Scripts\\python.exe jarvisctl.py stats
+    .venv\\Scripts\\python.exe jarvisctl.py status | stats | pause | resume | quit
+    .venv\\Scripts\\python.exe jarvisctl.py debug [on|off]
     .venv\\Scripts\\python.exe jarvisctl.py aec [on|off]
-    .venv\\Scripts\\python.exe jarvisctl.py pause
-    .venv\\Scripts\\python.exe jarvisctl.py resume
-    .venv\\Scripts\\python.exe jarvisctl.py quit
+    .venv\\Scripts\\python.exe jarvisctl.py quit silent
+Decisions: docs/decisions/control-lifecycle.md
 """
 
 import socket
@@ -18,18 +13,11 @@ import sys
 
 HOST = "127.0.0.1"
 PORT = 47123
+SOCKET_TIMEOUT_SECONDS = 3
 COMMANDS = {"status", "stats", "debug", "aec", "pause", "resume", "quit"}
-# "debug" alone toggles; "debug on"/"debug off" set it explicitly. "aec"
-# works the same way for echo cancellation (see echo_canceller.py):
-# "aec off" puts the wake word back to pausing whenever system audio
-# plays, without a restart.
-# "quit silent" skips the spoken goodbye and the spin-down earcon and
-# goes straight to releasing the audio devices -- it exists for the
-# sleep-triggered scheduled task, which fires once Windows has already
-# begun suspending, and where several seconds of blocking Piper playback
-# is the difference between finishing the teardown before the suspend
-# and straddling it (see main.py's _announce_and_shutdown). Anyone
-# quitting by hand wants the goodbye, so it is opt-in, not the default.
+# "debug"/"aec" alone toggle; "on"/"off" set explicitly ("aec off" gates the wake word whenever
+# system audio plays). "quit silent" skips the goodbye and earcon for the sleep-triggered task
+# (see main.py's _announce_and_shutdown); opt-in, since a manual quit wants the goodbye.
 ARGUMENTS = {"debug": {"on", "off"}, "aec": {"on", "off"}, "quit": {"silent"}}
 
 
@@ -49,14 +37,9 @@ def main():
 
     command = " ".join(args)
     try:
-        with socket.create_connection((HOST, PORT), timeout=3) as sock:
+        with socket.create_connection((HOST, PORT), timeout=SOCKET_TIMEOUT_SECONDS) as sock:
             sock.sendall(command.encode())
-            # Looped, not a single fixed-size recv() -- "stats" can be a
-            # multi-line reply well past what one read is guaranteed to
-            # return; the server closes the connection right after
-            # sending (see main.py's control loop), so reading until
-            # recv() returns empty reliably gets all of it regardless of
-            # size.
+            # Read to EOF, not one recv(): "stats" can exceed one read; the server closes after sending.
             chunks = []
             while True:
                 chunk = sock.recv(4096)

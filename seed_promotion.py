@@ -1,34 +1,11 @@
 """
-Phase 5: auto-promotes frequently-seen LLM-fallback utterances into
-the fast embedding-matcher path, so a phrasing that started out
-needing the LLM detour -- several seconds warm, ~13-27s cold (see
-llm_intent.py) -- becomes instant once it's proven to be something the
-user actually says regularly. Manual, on demand only --
-run directly (`python seed_promotion.py`), not wired into main.py's
-startup at all: embedding a bigger seed list adds measurable startup
-time, and the user would rather trigger this by hand when they know a
-new phrasing has become common. The 24h gate below (PROMOTION_INTERVAL_
-SECONDS) exists so re-running this by hand doesn't reprocess the whole
-log every time, not because anything calls it automatically -- pass
-force=True (as the __main__ entry point below does) to ignore it.
+Promotes frequently seen LLM-fallback utterances into the fast embedding path. Manual only
+(`python seed_promotion.py`): a bigger seed list adds startup embedding time, so nothing calls it
+automatically. Only bounded-enum actions are logged (compound labels are a small fixed seed bucket);
+free-text actions like focus_vscode_repo never are. A (text, label) pair needs PROMOTION_THRESHOLD
+sightings, and load_learned_seeds drops any label compound_label() could not produce.
 
-Scope: only the bounded-enum actions (focus_or_launch_app, minimize_app,
-switch_desktop) get logged/promoted here. Their compound labels
-("focus_or_launch_app:chrome", "switch_desktop:next", ...) are a small
-fixed set that makes sense as embedding-matcher seed buckets. Free-text
-actions (focus_vscode_repo) are never logged -- there's no fixed bucket
-to promote an arbitrary repo name into.
-
-Promotion requires the same (text, label) pair to have been seen at
-least PROMOTION_THRESHOLD times, not just once -- guards against a
-single LLM misclassification becoming a permanent bad fast-path seed.
-This alone wasn't enough in practice: two near-duplicate Whisper
-hallucinations of TRANSCRIBE_HOTWORDS fragments (main.py) each landed
-at count 1 against a threshold of 2, one utterance away from being
-promoted permanently. load_learned_seeds() below now also rejects any
-label that isn't one of the exact compound shapes compound_label()
-itself would ever produce -- defense in depth against a bad or
-hand-edited learned_seeds.json, not just a bad count.
+Decisions: docs/decisions/intent-resolution.md
 """
 
 import json
@@ -45,11 +22,8 @@ PROMOTION_STATE_PATH = Path(__file__).parent / "logs" / "seed_promotion_state.js
 PROMOTION_INTERVAL_SECONDS = 24 * 60 * 60
 PROMOTION_THRESHOLD = 3
 
-# The exact set of labels compound_label() can ever produce -- anything
-# else in learned_seeds.json (a bad promotion from before this fix, or
-# a hand edit) is silently dropped rather than trusted, since the
-# embedding matcher would otherwise happily match against and confidently
-# "resolve" an intent nothing in actions.py knows how to dispatch.
+# Exactly the labels compound_label() can produce; anything else in learned_seeds.json (a hand edit
+# or bad promotion) is dropped, or the matcher would confidently resolve an undispatchable intent.
 _VALID_LABELS = (
     {f"focus_or_launch_app:{app}" for app in APPS}
     | {f"minimize_app:{app}" for app in APPS}
@@ -109,12 +83,10 @@ def _save_state(state: dict) -> None:
 
 def maybe_run_promotion(existing_seeds: dict[str, list[str]], force: bool = False) -> list[str]:
     """
-    Runs the promotion pass if 24h+ have passed since the last one, or
-    always when `force=True` (the manual `python seed_promotion.py`
-    entry point below uses this). `existing_seeds` (the static INTENTS
-    table) is checked so a phrase already covered isn't promoted again.
-    Returns human-readable descriptions of what got promoted -- empty
-    if nothing ran or nothing qualified.
+    Run a promotion pass if 24h+ passed since the last one, or always with force=True (the only
+    caller, `python seed_promotion.py`, passes it, so the gate is inert in practice).
+    existing_seeds (static INTENTS) stops known phrases being promoted again. Returns descriptions
+    of what got promoted.
     """
     state = _load_state()
     if not force and time.time() - state.get("last_run", 0) < PROMOTION_INTERVAL_SECONDS:

@@ -1,7 +1,5 @@
 """
-Makes the project root importable from tests/ -- tests/ has no
-__init__.py (plain pytest "rootdir" layout), so without this, `import
-actions`/`import main`/etc. from a test module would fail to find them.
+Puts the project root on sys.path: tests/ has no __init__.py, so `import actions` would fail.
 """
 
 import sys
