@@ -40,6 +40,14 @@ def matcher():
         ("close file explorer", "minimize_app:file_explorer"),
         ("what's on my screen", "describe_screen"),
         ("what am I looking at right now", "describe_screen"),
+        ("play some music", "play_music"),
+        ("play the song", "play_music"),
+        ("play music on spotify", "play_music"),
+        # Bare transport words and every way of stopping must stay on the toggle key.
+        ("play", "media_play_pause"),
+        ("pause the music", "media_play_pause"),
+        ("stop the music", "media_play_pause"),
+        ("open d drive", "focus_or_launch_app:local_disk_d"),
     ],
 )
 def test_known_phrases_match_expected_intent(matcher, phrase, expected_intent):

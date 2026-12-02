@@ -72,6 +72,7 @@ def _callbacks_from_a_live_main(monkeypatch):
 
     monkeypatch.setattr(main.sd, "InputStream", FakeInputStream)
     monkeypatch.setattr(main, "_acquire_single_instance_lock", lambda: None)
+    monkeypatch.setattr(main, "_raise_process_priority", lambda: None)
     monkeypatch.setattr(main, "_log_event", lambda *a, **k: None)
     monkeypatch.setattr(main.hud, "init", lambda: None)
     monkeypatch.setattr(main, "speak", lambda *a, **k: None)

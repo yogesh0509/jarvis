@@ -121,6 +121,39 @@ def test_resolve_monitor_mention_unnamed_when_screen_n_fallback():
     assert monitors.resolve_monitor_mention("the other screen", fallback, current_key="screen_1") == ("screen_2", "ok")
 
 
+# --- destination_clause / mentions_screen -----------------------------------
+
+
+def test_destination_clause_never_reads_the_named_source_as_the_target():
+    # "move vs code from a laptop screen to monitor" moved the window TO the laptop: the whole
+    # utterance was resolved and laptop words win over monitor words.
+    cases = {
+        "move vs code from a laptop screen to monitor": "monitor",
+        "move vs code to the monitor from my laptop": "the monitor",
+        "move this onto my laptop screen.": "my laptop screen",
+        "put this on my laptop screen": "put this on my laptop screen",
+        "move this from my laptop": "move this",
+    }
+    for text, expected in cases.items():
+        assert monitors.destination_clause(text) == expected, text
+    clause = monitors.destination_clause("move vs code from a laptop screen to monitor")
+    assert monitors.resolve_monitor_mention(clause, _TWO, current_key="laptop") == ("monitor", "ok")
+
+
+def test_destination_clause_drops_an_incidental_number_before_the_destination():
+    # "move one chrome to my laptop screen": "one" made the whole utterance a declined numbered screen.
+    clause = monitors.destination_clause("move one chrome to my laptop screen")
+    assert monitors.resolve_monitor_mention(clause, _TWO) == ("laptop", "ok")
+    assert monitors.resolve_monitor_mention(monitors.destination_clause("move this to screen 2"), _TWO) == (None, "numbered")
+
+
+def test_mentions_screen_is_false_for_a_virtual_desktop():
+    assert monitors.mentions_screen("my laptop screen") is True
+    assert monitors.mentions_screen("the other monitor") is True
+    assert monitors.mentions_screen("the next desktop") is False
+    assert monitors.mentions_screen("the other desktop") is False
+
+
 # --- plan_move_rect ---------------------------------------------------------
 
 

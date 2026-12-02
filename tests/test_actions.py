@@ -145,7 +145,6 @@ def test_dispatch_llm_action_routes_snap_window(monkeypatch):
 # _NO_PARAM_ACTIONS.
 _TEXT_HINT_ACTIONS = (
     "describe_screen",
-    "move_to_monitor",
     "volume_up",
     "volume_down",
     "set_timer",
@@ -158,7 +157,7 @@ _TEXT_HINT_ACTIONS = (
 
 def test_dispatch_llm_action_routes_no_param_actions_with_no_args(monkeypatch):
     for label in actions._NO_PARAM_ACTIONS:
-        if label in _TEXT_HINT_ACTIONS:
+        if label in _TEXT_HINT_ACTIONS or label == "move_to_monitor":
             continue
         calls = []
         monkeypatch.setitem(actions.ACTIONS, label, lambda calls=calls: calls.append(True) or "ok")
@@ -741,3 +740,291 @@ def test_screenshots_dir_falls_back_to_pictures_when_the_folder_is_not_known_yet
 
     monkeypatch.setattr(actions.shell, "SHGetKnownFolderPath", _lookup)
     assert actions._screenshots_dir() == actions.Path(r"C:\Users\x\OneDrive\Pictures\Screenshots")
+
+
+# --- named repos (places.REPOS) ---
+
+
+def test_parse_fast_path_intent_named_repo():
+    assert actions.parse_fast_path_intent("focus_vscode_repo:haystack") == {
+        "action": "focus_vscode_repo",
+        "app": "vscode",
+        "direction": "none",
+        "repo": "haystack",
+    }
+
+
+def _fake_code_windows(monkeypatch, windows):
+    """windows: mutable [(hwnd, title)]."""
+    focused, launches = [], []
+    monkeypatch.setattr(actions, "_code_windows", lambda: list(windows))
+    monkeypatch.setattr(actions, "_force_foreground", focused.append)
+    monkeypatch.setattr(actions, "is_window_on_current_desktop", lambda hwnd: True)
+    monkeypatch.setattr(actions, "_poll_until", lambda predicate, **kw: predicate())
+    monkeypatch.setattr(actions.subprocess, "Popen", lambda cmd, **kw: launches.append(cmd))
+    return focused, launches
+
+
+def test_named_repo_focuses_its_own_window_not_a_file_of_the_same_name(monkeypatch):
+    windows = [
+        (11, "notes.md - jarvis - Visual Studio Code"),
+        (22, "address.md - notes [WSL: Ubuntu-24.04] - Visual Studio Code"),
+    ]
+    focused, launches = _fake_code_windows(monkeypatch, windows)
+
+    result = actions.focus_vscode_repo("notes")
+
+    assert result.status == "ok"
+    assert focused == [22] and launches == []
+
+
+def test_named_repo_opens_in_vscode_when_no_window_has_it(monkeypatch):
+    windows = [(11, "main.py - jarvis - Visual Studio Code")]
+    focused, launches = _fake_code_windows(monkeypatch, windows)
+
+    def _launch(cmd, **kw):
+        launches.append(cmd)
+        windows.append((33, "Haystack [WSL: Ubuntu-24.04] - Visual Studio Code"))
+
+    monkeypatch.setattr(actions.subprocess, "Popen", _launch)
+
+    result = actions.focus_vscode_repo("haystack")
+
+    assert result.status == "ok" and "Haystack" in result.text
+    assert launches == [actions.places.repo_launch_command("haystack")]
+    assert focused == [33]
+
+
+def test_named_repo_reports_honestly_when_its_window_never_appears(monkeypatch):
+    focused, launches = _fake_code_windows(monkeypatch, [])
+
+    result = actions.focus_vscode_repo("haystack")
+
+    assert result.status == "failed"
+    assert len(launches) == 1 and focused == []
+
+
+def test_an_unlisted_repo_name_still_only_focuses_and_never_launches(monkeypatch):
+    windows = [(11, "bridge.sol - CrossChain Hub - Visual Studio Code")]
+    focused, launches = _fake_code_windows(monkeypatch, windows)
+
+    assert actions.focus_vscode_repo("crosschain").status == "ok"
+    assert actions.focus_vscode_repo("payments_api").status == "failed"
+    assert focused == [11] and launches == []
+
+
+# --- play_music ---
+
+
+def _fake_spotify(monkeypatch, titles, starts_on_post=1):
+    """titles: mutable {hwnd: title}; the nth play post starts a track."""
+    posts, launches = [], []
+
+    def _post(*args):
+        posts.append(args)
+        if len(posts) >= starts_on_post:
+            titles[args[0]] = "King - KODAK"
+
+    monkeypatch.setattr(actions, "_spotify_windows", lambda: list(titles))
+    monkeypatch.setattr(actions.win32gui, "GetWindowText", lambda hwnd: titles[hwnd])
+    monkeypatch.setattr(actions.win32gui, "PostMessage", _post)
+    monkeypatch.setattr(actions, "_poll_until", lambda predicate, **kw: predicate())
+    monkeypatch.setattr(actions.subprocess, "Popen", lambda cmd, **kw: launches.append(cmd))
+    return posts, launches
+
+
+def test_play_music_tells_an_idle_spotify_to_play(monkeypatch):
+    posts, launches = _fake_spotify(monkeypatch, {7: "Spotify Premium"})
+
+    result = actions.play_music()
+
+    assert result.status == "ok" and result.text in phrases.PHRASES["music_playing"]
+    assert posts == [(7, actions._WM_APPCOMMAND, 7, actions._APPCOMMAND_MEDIA_PLAY << 16)]
+    assert launches == []
+
+
+def test_play_music_leaves_a_playing_spotify_alone(monkeypatch):
+    # A toggle key would pause it.
+    posts, launches = _fake_spotify(monkeypatch, {7: "King - KODAK"})
+
+    result = actions.play_music()
+
+    assert result.status == "no_effect"
+    assert posts == [] and launches == []
+
+
+def test_play_music_launches_spotify_first_when_it_is_not_running(monkeypatch):
+    titles = {}
+    posts, launches = _fake_spotify(monkeypatch, titles)
+
+    def _launch(cmd, **kw):
+        launches.append(cmd)
+        titles[7] = "Spotify Premium"
+
+    monkeypatch.setattr(actions.subprocess, "Popen", _launch)
+
+    result = actions.play_music()
+
+    assert result.status == "ok"
+    assert launches == [actions.APPS["spotify"]["launch_command"]] and len(posts) == 1
+
+
+def test_play_music_retries_while_a_starting_spotify_ignores_it(monkeypatch):
+    posts, _ = _fake_spotify(monkeypatch, {7: "Spotify Premium"}, starts_on_post=3)
+
+    assert actions.play_music().status == "ok"
+    assert len(posts) == 3
+
+
+def test_play_music_reports_honestly_when_nothing_starts(monkeypatch):
+    posts, _ = _fake_spotify(monkeypatch, {7: "Spotify Premium"}, starts_on_post=99)
+
+    result = actions.play_music()
+
+    assert result.status == "failed" and result.text in phrases.PHRASES["music_not_started"]
+
+
+def test_play_music_reports_honestly_when_spotify_never_comes_up(monkeypatch):
+    posts, launches = _fake_spotify(monkeypatch, {})
+
+    result = actions.play_music()
+
+    assert result.status == "failed" and result.text in phrases.PHRASES["music_no_spotify_window"]
+    assert len(launches) == 1 and posts == []
+
+
+# --- the HUD's own terminal window ---
+
+
+def test_the_hud_s_own_terminal_window_is_never_an_app_match(monkeypatch):
+    monkeypatch.setattr(actions.win32gui, "IsWindowVisible", lambda hwnd: True)
+    monkeypatch.setattr(actions.win32gui, "GetWindowText", lambda hwnd: "Jarvis")
+    monkeypatch.setattr(actions.win32gui, "GetClassName", lambda hwnd: "CASCADIA_HOSTING_WINDOW_CLASS")
+    monkeypatch.setattr(actions, "_process_exe_name", lambda hwnd: "windowsterminal.exe")
+    monkeypatch.setattr(actions, "_own_terminal_window", lambda: 500)
+
+    assert actions._matches_app(500, "terminal") is False
+    assert actions._matches_app(501, "terminal") is True
+
+
+def test_own_terminal_window_is_the_root_owner_of_the_console(monkeypatch):
+    owners = {(40, actions.win32con.GA_ROOTOWNER): 500}
+    monkeypatch.setattr(actions.win32console, "GetConsoleWindow", lambda: 40)
+    monkeypatch.setattr(actions.win32gui, "GetAncestor", lambda hwnd, flag: owners.get((hwnd, flag), 0))
+    assert actions._own_terminal_window() == 500
+
+    monkeypatch.setattr(actions.win32console, "GetConsoleWindow", lambda: 0)
+    assert actions._own_terminal_window() == 0
+
+
+_SCREENS = [
+    actions.monitors.MonitorInfo(r"\\.\DISPLAY1", "monitor", False, True, "", (0, 0, 1920, 1080), (0, 0, 1920, 1040)),
+    actions.monitors.MonitorInfo(r"\\.\DISPLAY2", "laptop", True, False, "", (0, 1080, 1536, 1944), (0, 1080, 1536, 1904)),
+]
+
+
+def _window(hwnd, monitor_key, z_index, minimized=False):
+    return actions.window_context.WindowInfo(hwnd, f"window {hwnd}", monitor_key, z_index, False, minimized, False, True)
+
+
+@pytest.fixture
+def fake_screens(monkeypatch):
+    placed = []
+    monkeypatch.setattr(actions.monitors, "list_monitors", lambda **kw: _SCREENS)
+    monkeypatch.setattr(actions.window_context, "foreground_monitor_key", lambda: "laptop")
+    monkeypatch.setattr(actions.win32gui, "GetForegroundWindow", lambda: 7)
+    monkeypatch.setattr(actions.win32gui, "IsWindow", lambda hwnd: True)
+    monkeypatch.setattr(actions.win32gui, "IsIconic", lambda hwnd: False)
+    monkeypatch.setattr(actions, "_own_terminal_window", lambda: 500)
+    monkeypatch.setattr(actions, "_resolve_app_key_for_window", lambda hwnd: "vscode" if hwnd == 7 else None)
+    monkeypatch.setattr(actions, "_force_foreground", lambda hwnd: None)
+    monkeypatch.setattr(actions, "_place_on_monitor", lambda hwnd, key, by_key: placed.append((hwnd, key)) or True)
+    return placed
+
+
+def test_move_to_monitor_moves_the_named_app_not_the_focused_window(fake_screens, monkeypatch):
+    monkeypatch.setattr(actions, "_find_app_windows", lambda app, current_desktop_only=True: [21, 22])
+    monkeypatch.setattr(
+        actions.window_context, "enrich_windows", lambda hwnds: [_window(21, "laptop", 0), _window(22, "monitor", 1)]
+    )
+    result = actions.move_window_to_monitor("move one chrome to my laptop screen", "chrome")
+    assert fake_screens == [(22, "laptop")]
+    assert result.status == "ok" and "Chrome" in result.text
+
+
+def test_move_to_monitor_reads_the_destination_not_the_source(fake_screens):
+    result =actions.move_window_to_monitor("move this from a laptop screen to monitor")
+    assert fake_screens == [(7, "monitor")]
+    assert result.status == "ok" and "VS Code" in result.text
+
+
+def test_move_to_monitor_finds_the_app_named_in_a_bare_fast_path_match(fake_screens, monkeypatch):
+    # The move_to_monitor seed label carries no app: "move spotify to the other screen".
+    looked_up = []
+    monkeypatch.setattr(
+        actions, "_find_app_windows", lambda app, current_desktop_only=True: looked_up.append(app) or [31]
+    )
+    monkeypatch.setattr(actions.window_context, "enrich_windows", lambda hwnds: [_window(31, "laptop", 0)])
+    actions.move_window_to_monitor("move spotify to the other screen")
+    assert looked_up == ["spotify"] and fake_screens == [(31, "monitor")]
+    assert actions._app_named_in("move vs code".split()) == "vscode"
+    assert actions._app_named_in("move it".split()) is None
+
+
+def test_move_to_monitor_this_means_the_focused_window_even_with_an_app(fake_screens, monkeypatch):
+    monkeypatch.setattr(actions, "_find_app_windows", lambda *a, **kw: pytest.fail("app windows looked up for 'this'"))
+    actions.move_window_to_monitor("move this to the monitor", "chrome")
+    assert fake_screens == [(7, "monitor")]
+
+
+def test_move_to_monitor_named_app_not_open_never_launches(fake_screens, monkeypatch):
+    monkeypatch.setattr(actions, "_find_app_windows", lambda app, current_desktop_only=True: [])
+    monkeypatch.setattr(actions.window_context, "enrich_windows", lambda hwnds: [])
+    monkeypatch.setattr(actions.subprocess, "Popen", lambda *a, **kw: pytest.fail("launched"))
+    result = actions.move_window_to_monitor("move chrome to my laptop", "chrome")
+    assert result.status == "no_effect" and result.text in [
+        p.format(app="Chrome") for p in phrases.PHRASES["move_monitor_app_missing"]
+    ]
+    assert fake_screens == []
+
+
+def test_move_and_snap_never_act_on_jarvis_s_own_window(fake_screens, monkeypatch):
+    monkeypatch.setattr(actions.win32gui, "GetForegroundWindow", lambda: 500)
+    monkeypatch.setattr(actions.win32api, "keybd_event", lambda *a: pytest.fail("snapped Jarvis's own window"))
+    assert actions.move_window_to_monitor("move this to my laptop").text in phrases.PHRASES["own_window_focused"]
+    assert actions.snap_window("left").text in phrases.PHRASES["own_window_focused"]
+    assert fake_screens == []
+
+
+def test_snap_window_names_what_it_snapped(fake_screens, monkeypatch):
+    monkeypatch.setattr(actions.win32api, "keybd_event", lambda *a: None)
+    monkeypatch.setattr(actions.time, "sleep", lambda s: None)
+    result = actions.snap_window("left")
+    assert result.text in [p.format(app="VS Code", direction="left") for p in phrases.PHRASES["snap_app"]]
+
+
+def test_dispatch_passes_utterance_and_app_to_move_to_monitor(monkeypatch):
+    calls = []
+    monkeypatch.setitem(actions.ACTIONS, "move_to_monitor", lambda text, app: calls.append((text, app)) or "ok")
+    actions.dispatch_llm_action({"action": "move_to_monitor", "app": "vscode", "direction": "none", "repo": ""}, "move vs code to my laptop")
+    assert calls == [("move vs code to my laptop", "vscode")]
+    assert actions.parse_fast_path_intent("move_to_monitor")["action"] == "move_to_monitor"
+
+
+@pytest.mark.parametrize(
+    "action, app, text, expected",
+    [
+        ("focus_or_launch_app", "chrome", "move one Chrome to my laptop screen", ("move_to_monitor", "chrome")),
+        ("focus_or_launch_app", "chrome", "put chrome on my laptop screen", ("move_to_monitor", "chrome")),
+        ("switch_desktop", "none", "move this window to my laptop", ("move_to_monitor", "none")),
+        ("snap_window", "none", "move this to the other screen", ("move_to_monitor", "none")),
+        ("switch_desktop", "none", "move this to the next desktop", ("switch_desktop", "none")),
+        ("snap_window", "none", "snap this to the left", ("snap_window", "none")),
+        ("focus_or_launch_app", "chrome", "open chrome on my laptop screen", ("focus_or_launch_app", "chrome")),
+        ("describe_screen", "none", "move on, what's on my laptop screen", ("describe_screen", "none")),
+    ],
+)
+def test_reroute_screen_move(action, app, text, expected):
+    parsed = {"action": action, "app": app, "direction": "left" if action == "snap_window" else "none", "repo": ""}
+    rerouted = actions.reroute_screen_move(parsed, text)
+    assert (rerouted["action"], rerouted["app"]) == expected

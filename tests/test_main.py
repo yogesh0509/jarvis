@@ -142,6 +142,11 @@ def test_gate_is_disabled_by_default():
     assert transcript_gates.TRANSCRIPT_GATE_ENFORCED is False
 
 
+def test_gate_is_enforced_only_while_system_output_plays():
+    assert transcript_gates.gate_enforced(output_playing=True) is True
+    assert transcript_gates.gate_enforced(output_playing=False) is False
+
+
 def test_format_stats_includes_rejected_label_only_when_nonzero():
     stats = {"total": 1, "rejected": 1, "recent": deque([{"ts": 0, "text": "hey job is", "category": "rejected", "note": "avg_logprob"}])}
     output = status_format._format_stats(stats)
@@ -291,3 +296,30 @@ def test_log_event_never_raises_even_if_rotation_itself_fails(monkeypatch):
     monkeypatch.setattr(main, "_rotate_session_log_if_needed", lambda: (_ for _ in ()).throw(OSError("disk full")))
     monkeypatch.setattr(main, "_log_event_call_count", main._LOG_ROTATE_CHECK_EVERY - 1)
     main._log_event("boot")  # must not raise -- logging must never take the listener down
+
+
+class _FakeProcess:
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.requested = []
+
+    def nice(self, value):
+        if self.fail:
+            raise PermissionError("denied")
+        self.requested.append(value)
+
+
+def test_process_priority_is_raised_to_above_normal_and_no_higher(monkeypatch):
+    # HIGH or REALTIME could starve the desktop; NORMAL loses the speedup under a busy desktop.
+    proc = _FakeProcess()
+    monkeypatch.setattr(main.psutil, "Process", lambda: proc)
+    main._raise_process_priority()
+    assert proc.requested == [main.psutil.ABOVE_NORMAL_PRIORITY_CLASS]
+
+
+def test_a_refused_priority_change_is_logged_not_raised(monkeypatch):
+    events = []
+    monkeypatch.setattr(main.psutil, "Process", lambda: _FakeProcess(fail=True))
+    monkeypatch.setattr(main, "_log_event", lambda kind, **kw: events.append(kind))
+    main._raise_process_priority()  # must not raise: boot continues at normal priority
+    assert events == ["priority_raise_failed"]

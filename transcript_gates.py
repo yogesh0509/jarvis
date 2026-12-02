@@ -23,11 +23,15 @@ def _is_dictation_stop_phrase(text: str) -> bool:
 
 
 # --- pre-LLM transcript gate ---
-# Ships OFF: logs "transcript_would_reject" only; flip TRANSCRIPT_GATE_ENFORCED by hand once data
-# separates noise from real commands. Gates only the LLM-bound branch, never a >=0.80 fast-path
-# match.
+# Shadow-only (logs "transcript_would_reject") except while system output plays, when lyrics and
+# dialogue make most would-rejects noise. Gates only the LLM-bound branch, never a >=0.80
+# fast-path match.
 # See docs/decisions/transcription.md
 TRANSCRIPT_GATE_ENFORCED = False
+
+
+def gate_enforced(output_playing: bool) -> bool:
+    return TRANSCRIPT_GATE_ENFORCED or output_playing
 
 _REJECT_NO_SPEECH_PROB = 0.6
 _REJECT_AVG_LOGPROB = -1.0

@@ -76,7 +76,8 @@ Push-to-talk is a second entry into the same matcher -> LLM -> actions -> tts pa
 | `system-output-aec.md` | music/video triggering commands or blocking wake, AEC, loopback, output gate (first check: `jarvis status`, `jarvis aec`). `echo_canceller.py`, `loopback.py`, `output_monitor.py` |
 | `transcription.md` | Whisper accuracy AND decode latency (temperature fallback; a second cause of >30s replies), hotwords, mic level/clipping, hallucinated transcripts, the shadow pre-LLM gate (`transcript_gates.py`), fuzzy repair. `transcript` events |
 | `intent-resolution.md` | embedding fast path, LLM fallback, seeds/thresholds, social intents, seed promotion, apps registry/discovery, registries that must stay in sync, false-positive guards (numbered desktop, questions: `_QUERY_SHAPED_ACTIONS`) |
-| `llm-latency.md` | slow replies (also see `transcription.md`), LLM prompt/schema char budget, prewarm, persisted KV cache, deep-sleep unload. `llm_intent.py` |
+| `places.md` | "open <repo>" / "open downloads" by name, adding a repo or folder, "open terminal" (WSL, never the HUD window), "play some music". `places.py`, `actions.play_music` |
+| `llm-latency.md` | slow replies (also see `transcription.md`), LLM prompt/schema char budget, prewarm, persisted KV cache, deep-sleep unload, process priority. `llm_intent.py` |
 | `screens-windows.md` | virtual desktops, monitors, "move this to my laptop screen" (`move_to_monitor`), describe screen, focus stealing, DPI. `monitors.py`, `virtual_desktop.py` |
 | `window-context.md` | which window when several are open, title hints, cycle-on-repeat; also the interrogative guard ("sounded like a question"), move-vs-switch_desktop guard, Spotify/now_playing, deictic screen context. `window_context.py`, `app_titles.py` |
 | `voice-replies.md` | TTS, barge-in, earcons, phrases, mic mute while speaking. `tts.py`, `phrases.py`, `earcons.py` |

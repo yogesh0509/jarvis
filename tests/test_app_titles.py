@@ -34,6 +34,20 @@ def test_describe_vscode(title, expected):
 @pytest.mark.parametrize(
     "title, expected",
     [
+        ("● - where do i provide • Untitled-1 - Haystack [WSL: Ubuntu-24.04] - Visual Studio Code", "Haystack"),
+        ("Claude Code - portfolio-yogesh0509 [WSL: Ubuntu-24.04] - Visual Studio Code", "portfolio-yogesh0509"),
+        ("notes.md - jarvis - Visual Studio Code", "jarvis"),  # the folder, never the file
+        ("Haystack [WSL: Ubuntu-24.04] - Visual Studio Code", "Haystack"),  # no editor open
+        ("", None),
+    ],
+)
+def test_vscode_root_is_the_workspace_folder(title, expected):
+    assert app_titles.vscode_root(title) == expected
+
+
+@pytest.mark.parametrize(
+    "title, expected",
+    [
         ("shannon entropy - Google Search - Google Chrome", "shannon entropy"),
         ("New Tab - Google Chrome", "New Tab"),
         ("Lexer and Parser Explained - Google Chrome", "Lexer and Parser Explained"),

@@ -20,21 +20,27 @@ folder windows close with it, the same as Task Manager's Restart.
 - Hold Right Ctrl while it's talking to cut off a long reply and speak immediately
 - An unfamiliar phrasing takes a couple seconds longer (local AI fallback) -- it says "One moment, sir" while it thinks; that's normal, not a hang
 
-**Apps** (Chrome, Discord, VS Code, File Explorer, Settings, D: drive, Windows Terminal, Spotify curated by name; anything else in your Start Menu found automatically)
+**Apps** (Chrome, Discord, VS Code, File Explorer, Settings, D: drive, the terminal, Spotify curated by name; anything else in your Start Menu found automatically)
 - "open chrome" / "bring up discord" -- brings it forward if open, launches it otherwise
+- "open terminal" -- a WSL (Ubuntu) terminal; Jarvis's own window never counts as "the terminal"
 - "minimize chrome" / "close discord" -- **"close" always means minimize**, never quits an app
 - "maximize chrome"
 - "how many chrome windows are open" -- counts across every desktop
 - Several windows of the same app open? Name what you're after ("the chrome window with the football stream"), or repeat the command within a few seconds to cycle to the next one
 - An app that isn't installed/registered gets an honest decline, never a guess
 
+**Folders** (Downloads, Desktop, Documents, Screenshots, C: drive)
+- "open downloads" / "open my documents folder" / "show me my screenshots" / "open C drive" -- brings that folder's window forward, or opens it
+- Start with "open" (or "bring up", "show me") and say just the folder's name; other folders aren't registered yet
+
 **Desktops**
 - "switch to the next/previous desktop" -- next/previous only, no specific numbers
-- "snap this window to the left/right" -- Windows' half-screen snap, whatever has focus
+- "snap this window to the left/right" -- Windows' half-screen snap of whatever has focus (it can't target an app by name; the reply says what it snapped)
 
 **System controls**
 - "turn the volume up/down" / "mute"
 - "play" / "pause" / "skip this track" / "previous track"
+- "play some music" / "put on some music" / "play the song" -- starts Spotify playing, opening it first if needed; never pauses music that's already on
 - "lock my computer" -- genuinely locks your screen
 - "take a screenshot" -- the screen your focused window is on; "screenshot my laptop screen" / "the monitor" / "the other screen" for a specific one, "both screens" for everything. Saved to Windows' own Screenshots folder (OneDrive's, if Pictures is backed up there)
 - "restart windows explorer" / "restart the taskbar" -- what Task Manager's Restart does for Windows Explorer; you have to say "explorer", "taskbar" or "start menu" ("restart my computer" gets a polite no -- it can't restart the PC)
@@ -47,7 +53,8 @@ folder windows close with it, the same as Task Manager's Restart.
 - "cancel the timer", "how much time is left"
 
 **VS Code**
-- "switch to the bdk_wallet window in vscode" -- jumps to the open window whose title contains that name
+- "open haystack" / "go to notes" / "open bdk wallet" -- jumps to that repo's window, or opens the repo in VS Code if it isn't open. Named repos: Haystack, notes, bdk wallet, portfolio, jarvis, Djed Solidity, DjedShu, programming bitcoin
+- "switch to the crosschain window in vscode" -- any other name only jumps to an already-open window whose title contains it
 
 **Read-only questions**
 - "what's playing" / "what song is this" -- Spotify's current track, or an honest "can't tell" if it's paused or idle
@@ -55,6 +62,8 @@ folder windows close with it, the same as Task Manager's Restart.
 **Screens** (laptop + external monitor)
 - "what's on my screen" / "what's on my laptop screen" / "what's on the monitor" -- describes it, grouped by app
 - "move this to my laptop screen" / "move this to the monitor" -- moves the focused window there, resized to fit
+- "move chrome to my laptop screen" / "move vs code from the laptop to the monitor" -- moves that app's window instead; only the screen after "to" counts
+- Jarvis's own window is never moved or snapped -- if it has focus, click the window you mean first (or name the app)
 - Numbered screens ("screen 2") aren't supported -- say "laptop" or "monitor" instead
 
 **Small talk**

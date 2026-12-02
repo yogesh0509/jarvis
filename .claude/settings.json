@@ -27,7 +27,7 @@
       "Bash(./.venv/Scripts/python.exe tools/logq.py:*)",
       "PowerShell(.venv/Scripts/python.exe tools/logq.py *)",
       "PowerShell(./.venv/Scripts/python.exe tools/logq.py *)",
-      "PowerShell(.\\.venv\\Scripts\\python.exe tools\\logq.py *)",
+      "PowerShell(.\\.venv\\Scripts\\python.exe tools\\logq.py *)"
     ],
     "ask": [
       "Bash(.venv/Scripts/python.exe tools/hygiene.py --update-baseline*)",

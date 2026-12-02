@@ -28,7 +28,7 @@ Every LLM field is re-validated against real enums in `llm_intent.validate_parse
 (the grammar is never the only layer). "Close" means minimize; `restart_explorer`
 is the one action that closes windows. There is no confirmation step, so add one
 before any action with real side effects (delete/send).
-`apps_registry.py` (8 curated apps + Start Menu discovery) bounds app open/minimize.
+`apps_registry.py` (8 curated apps + Start Menu discovery + the folders in `places.py`) bounds app open/minimize.
 
 ## Threads and locks (main.py)
 
@@ -50,6 +50,7 @@ Root:
 - `actions.py` — every allowlisted action; the only dispatch target.
 - `apps_registry.py` — curated apps table (chrome, discord, vscode, file_explorer, settings, local_disk_d, terminal, spotify).
 - `app_discovery.py` — Start Menu scan that extends the registry; never overrides a curated entry.
+- `places.py` — named VS Code repos and Explorer folders; exact name lookup that runs before the matcher.
 - `intent_matcher.py` — fast path: bge-small embedding match, threshold 0.80.
 - `local_embedder.py` — ONNX inference for bge-small-en-v1.5 from `models/`; no HF auto-download.
 - `llm_intent.py` — fallback: Qwen2.5-1.5B via llama-cpp-python, grammar-constrained JSON; lazy load, prewarm, KV cache.

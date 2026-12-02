@@ -45,6 +45,12 @@ def describe_vscode(title: str) -> "str | None":
     return parts[0]
 
 
+def vscode_root(title: str) -> "str | None":
+    """The workspace folder a VS Code window has open: the title's last segment before the app name."""
+    t = _VSCODE_WSL.sub("", _VSCODE_SUFFIX.sub("", title or ""))
+    return t.split(" - ")[-1].strip() or None
+
+
 # --- Chrome (and Chrome-family: Edge shares this shape closely enough) ----
 
 _CHROME_SUFFIX = re.compile(r"\s*-\s*Google Chrome$")

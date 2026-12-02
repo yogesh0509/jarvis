@@ -50,6 +50,7 @@ TEST_UTTERANCES = [
     ("tell me a joke", "none"),  # should map to none + something in character
     # --- actions whose few-shot examples were dropped: must work from the enum + rules ---
     ("snap this window to the right", "snap_window"),
+    ("move vs code from a laptop screen to monitor", "move_to_monitor"),
     ("maximize discord", "maximize_app"),
     ("skip this track", "media_next_track"),
     ("mute", "toggle_mute"),

@@ -11,6 +11,7 @@ Decisions: docs/decisions/screens-windows.md
 
 import contextlib
 import ctypes
+import re
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -282,6 +283,31 @@ _NUMBER_WORDS = {
     "one", "two", "three", "four", "five", "1", "2", "3", "4", "5",
     "first", "second", "third", "fourth", "fifth",
 }
+_DESTINATION_MARKERS = {"to", "onto", "into"}
+_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def spoken_words(text: str) -> "list[str]":
+    """Lowercase tokens; apostrophes dropped, punctuation ignored."""
+    return _WORD_RE.findall(text.lower().replace("'", ""))
+
+
+def destination_clause(text: str) -> str:
+    """
+    Pure. Words after the last "to"/"onto"/"into", cut at "from", so a named source screen is never
+    the target: "from my laptop to the monitor" -> "the monitor".
+    """
+    words = spoken_words(text)
+    markers = [i for i, word in enumerate(words) if word in _DESTINATION_MARKERS]
+    clause = words[markers[-1] + 1:] if markers else words
+    if "from" in clause:
+        clause = clause[: clause.index("from")]
+    return " ".join(clause)
+
+
+def mentions_screen(text: str) -> bool:
+    """Pure. True if text names a physical screen; "desktop" is not one."""
+    return bool(set(spoken_words(text)) & (_SCREEN_NOUNS | _LAPTOP_WORDS | {"external"}))
 
 
 def resolve_monitor_mention(
@@ -294,7 +320,7 @@ def resolve_monitor_mention(
       fail-closed screen_N naming); "numbered" declined, never guessed; "single" "other" with one
       monitor; "ambiguous" "other" with 3+ monitors.
     """
-    words = set(text.lower().replace("'", "").split())
+    words = set(spoken_words(text))
     if words & _NUMBER_WORDS:
         return None, "numbered"
     if not words & (_SCREEN_NOUNS | _OTHER_WORDS | _THIS_WORDS):

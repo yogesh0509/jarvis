@@ -57,7 +57,7 @@ Tests: tests/test_state_machine.py::test_int16_conversion_saturates_instead_of_w
 - Sleeping/blocking on speech inside the control connection -- timeouts misreport quit.
 
 ## Pre-LLM garbage and hotword bias ("bdk wallet" dispatches)
-**Decision:** `TRANSCRIBE_HOTWORDS` carries only app names, desktop/window vocabulary and query phrasing -- no user repo/project names. `llm_intent.py`'s few-shot uses the fictional `payments_api` for `focus_vscode_repo`. `TRANSCRIPT_GATE_ENFORCED = False`: the whole pre-LLM transcript gate (avg_logprob is one of its checks) stays shadow-only (logs `transcript_would_reject`).
+**Decision:** `TRANSCRIBE_HOTWORDS` carries only app names, desktop/window vocabulary and query phrasing -- no user repo/project names. `llm_intent.py`'s few-shot uses the fictional `payments_api` for `focus_vscode_repo`. `TRANSCRIPT_GATE_ENFORCED = False`: the whole pre-LLM transcript gate (avg_logprob is one of its checks) stays shadow-only (logs `transcript_would_reject`) except while system output plays (transcription.md).
 **Why:**
 - The old hotword tail ("bdk wallet bdk cli Hashstack djed shu programming bitcoin bitshala") came back as literal transcript text from near-silent audio; rare tokens act as hallucination magnets.
 - The single `bdk_wallet` few-shot example became an attractor: bare "bdk" and "for what" both resolved to `focus_vscode_repo`/`bdk_wallet`.

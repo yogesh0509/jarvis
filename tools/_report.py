@@ -87,10 +87,11 @@ def report_transcript_gate(events: "list[dict]") -> None:
     See docs/decisions/observability.md
     """
     print("\n=== 2. Pre-LLM gate: would-reject vs. real dispatches (TRANSCRIPT_GATE_ENFORCED) ===")
-    would_reject = [e for e in events if e.get("kind") == "transcript_would_reject"]
+    would_reject = [e for e in events if e.get("kind") in ("transcript_would_reject", "transcript_rejected")]
     if not would_reject:
         print("  no transcript_would_reject events logged yet (gate has never had a candidate to flag)")
         return
+    enforced = sum(1 for e in would_reject if e.get("kind") == "transcript_rejected")
 
     # Actions seen per exact text across every logged resolution (fast-path or LLM).
     actions_by_text = defaultdict(Counter)
@@ -101,7 +102,7 @@ def report_transcript_gate(events: "list[dict]") -> None:
                 actions_by_text[e.get("text", "").strip().lower()][action] += 1
 
     by_reason = Counter(e.get("reason") for e in would_reject)
-    print(f"  {len(would_reject)} total, by reason:")
+    print(f"  {len(would_reject)} total ({enforced} enforced while system output played), by reason:")
     for reason, count in by_reason.most_common():
         print(f"    {reason}: {count}")
 

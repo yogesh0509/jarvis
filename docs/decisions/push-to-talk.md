@@ -9,8 +9,10 @@ Tests: tests/test_state_machine.py::test_hotkey_pre_buffer_always_covers_the_ful
 - Side effect: the Windows mic-in-use indicator stays lit while paused; that is this idle stream, not the wake path (which really is stopped).
 - Exempt from pause, deep sleep and the output gate on purpose: it is the manual override that can resume a paused Jarvis. `on_release` never checks `state["enabled"]`; its worker calls `_ensure_heavy_models_loaded()` so a press after pause reloads the models (slow) instead of failing. Don't add enabled/output-gate checks to `on_press`/`_confirm_hotkey_hold`/`on_release`.
 - The stream has only the callback-stopped watchdog; the silence latch (`INPUT_SILENCE_SECONDS`) judges the main stream only. A wedged driver on this side shows up as repeated `hotkey_no_speech` `vad_gate` events with peak ~0 -- that is why `peak` is logged; don't remove it.
+- Raw is also the better input for Whisper over music: an offline double-talk sim transcribed AEC3's output worse than the raw mix (system-output-aec.md open gaps). Over loud music push-to-talk still mishears; the pre-LLM gate refuses those while output plays (transcription.md).
 **Rejected — don't retry:**
 - Opening an `InputStream` per press -- cold-open corruption.
+- Feeding push-to-talk the echo-cancelled main stream while AEC covers -- AEC3's double-talk suppression damages the command more than the music bleed does (sim above).
 
 ## Hold threshold (current: 1.0s)
 **Decision:** `HOTKEY_HOLD_THRESHOLD_SECONDS` = 1.0. `on_press` starts a `threading.Timer`; only if the key is still down when it fires does `_confirm_hotkey_hold` (a) barge in via `interrupt_speech()` if speaking and (b) arm capture, seeding `hotkey_frames` from the pre-buffer. A tap does nothing and leaves no trace (no log, no HUD). OS key auto-repeat is ignored.

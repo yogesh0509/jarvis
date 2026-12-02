@@ -73,6 +73,15 @@ PHRASES = {
         "No VS Code window for {repo} that I can find.",
         "Nothing open in VS Code for {repo}, sir.",
     ),
+    "vscode_opening": (
+        "Opening {repo} in VS Code, sir.",
+        "Wasn't open -- bringing up {repo} now.",
+        "Starting up {repo} for you.",
+    ),
+    "vscode_open_no_window": (
+        "I've asked VS Code for {repo}, sir, but its window hasn't appeared yet.",
+        "Told VS Code to open {repo} -- nothing on screen from it so far.",
+    ),
     "vscode_switching": (
         "Switching to {repo}, sir.",
         "Bringing up {repo}.",
@@ -91,6 +100,16 @@ PHRASES = {
         "Over to the {direction}.",
         "To the {direction}, sir.",
         "Snapped {direction}.",
+    ),
+    "snap_app": (
+        "Snapped {app} {direction}, sir.",
+        "Sent {app} to the {direction}.",
+        "Done -- {app} is on the {direction}, sir.",
+    ),
+    "own_window_focused": (
+        "My own window has focus, sir -- click the one you mean first.",
+        "That's me in focus, sir. Click the window you mean, then ask again.",
+        "I'd only be moving myself, sir -- click the window you mean first.",
     ),
     # --- media / system ---------------------------------------------
     "volume_up": ("Turning it up, sir.", "Up it goes.", "Louder, sir.", "Raising the volume."),
@@ -112,6 +131,21 @@ PHRASES = {
     ),
     "mute": ("Silenced, sir.", "Muted.", "Sound off.", "Quiet now, sir."),
     "play_pause": ("There you go.", "Done, sir.", "Toggled.", "Right away."),
+    "music_playing": ("Music's on, sir.", "Playing now.", "There you are -- Spotify's playing.", "On it goes."),
+    "music_already_playing": (
+        "Spotify's already playing, sir.",
+        "It's already playing.",
+        "Music's already on, sir.",
+    ),
+    "music_no_spotify_window": (
+        "I started Spotify, sir, but it hasn't come up yet.",
+        "Spotify's been told to open -- no sign of it so far.",
+    ),
+    "music_not_started": (
+        "Spotify's open, sir, but nothing started playing.",
+        "I pressed play and Spotify stayed quiet, sir.",
+        "Spotify's up, but I can't get it to play.",
+    ),
     "next_track": ("Skipping ahead, sir.", "Next one.", "Moving on.", "Ahead we go."),
     "prev_track": ("Going back a track, sir.", "Back one.", "Previous track, sir.", "Rewinding."),
     "lock": ("Locking up, sir.", "Locking the machine.", "Securing it now, sir."),
@@ -205,6 +239,16 @@ PHRASES = {
         "Over on {monitor} now, sir.",
         "Sent it to {monitor}.",
         "There it is, on {monitor}, sir.",
+    ),
+    "move_monitor_app_ok": (
+        "Sent {app} to {monitor}.",
+        "Moved {app} over to {monitor}, sir.",
+        "Done -- {app} is on {monitor} now, sir.",
+    ),
+    "move_monitor_app_missing": (
+        "I don't see {app} open on this desktop, sir.",
+        "There's no {app} window here to move, sir.",
+        "Nothing to move, sir -- {app} isn't open on this desktop.",
     ),
     "move_monitor_already_there": (
         "That's already on {monitor}, sir.",

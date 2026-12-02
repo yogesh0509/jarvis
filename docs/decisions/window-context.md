@@ -26,7 +26,7 @@ Tests: tests/test_window_context.py::test_rank_windows_hint_match_dominates_ever
 **Rejected — don't retry:** adding can/could/would/will to the opener list — those are the matcher's own seeded polite requests ("can you open chrome for me") and must keep dispatching; it would have broken two of its highest-confidence real seeds. Declining outright (loses the LLM rescue).
 
 ## Move vs switch_desktop guard
-**Decision:** if the resolved action is `switch_desktop` and the transcript contains "move" (`_looks_like_a_move_request`), decline.
+**Decision:** if the resolved action is `switch_desktop` and the transcript contains "move" (`_looks_like_a_move_request`), decline. A move whose destination names a physical screen ("move this window to my laptop") was already rerouted to `move_to_monitor` (screens-windows.md), so only desktop moves reach this guard.
 **Why:** "move this to the next desktop" resolves to `switch_desktop:next` at 0.940. No action moves a window across desktops (see screens-windows.md: `MoveWindowToDesktop` is access-denied), so unguarded it switches the user's desktop and leaves the window behind with no error. Ships regardless of whether a move-to-desktop action ever exists.
 
 ## Spotify registry entry and now_playing

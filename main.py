@@ -18,6 +18,7 @@ from collections import deque
 from pathlib import Path
 
 import numpy as np
+import psutil
 import sounddevice as sd
 import keyboard
 import win32api
@@ -26,12 +27,13 @@ import winerror
 from faster_whisper import WhisperModel
 from openwakeword.model import Model as WakeWordModel
 
-from intent_matcher import IntentMatcher
+from intent_matcher import IntentMatcher, MatchResult
 from actions import (
     dispatch_llm_action,
     llm_screen_context,
     morning_briefing,
     parse_fast_path_intent,
+    reroute_screen_move,
     save_current_layout,
 )
 from vad import SileroVAD
@@ -49,6 +51,7 @@ import hud
 import llm_intent
 import output_monitor
 import phrases
+import places
 import seed_promotion
 import timers
 from transcript_gates import (
@@ -56,8 +59,8 @@ from transcript_gates import (
     _CLIP_SAMPLE_FLOOR,
     _NUMBER_WORDS,
     _WAKE_ECHO_PHRASES,
-    TRANSCRIPT_GATE_ENFORCED,
     _acoustic_reject_reason,
+    gate_enforced,
     _is_dangerous_interrogative_match,
     _is_dictation_stop_phrase,
     _looks_deictic,
@@ -223,6 +226,18 @@ def _acquire_single_instance_lock():
         waited += SINGLE_INSTANCE_POLL_SECONDS
 
 
+def _raise_process_priority() -> None:
+    """Run the whole process above normal so a busy desktop can't stretch transcription and replies.
+
+    Not HIGH: never starve the desktop. Fail-open: a refused change only costs speed. See
+    docs/decisions/llm-latency.md
+    """
+    try:
+        psutil.Process().nice(psutil.ABOVE_NORMAL_PRIORITY_CLASS)
+    except Exception:
+        _log_event("priority_raise_failed", traceback=traceback.format_exc())
+
+
 def _redirect_output_if_headless():
     """pythonw.exe leaves stdout/stderr None; redirect both to logs/jarvis.log so output is not lost."""
     if sys.stdout is not None:
@@ -261,6 +276,7 @@ def _log_dead_thread(args):
 def main():
     _redirect_output_if_headless()
     _mutex = _acquire_single_instance_lock()
+    _raise_process_priority()
     threading.excepthook = _log_dead_thread
     hud.init()
 
@@ -1087,8 +1103,11 @@ def main():
             _record_stat("meta", text, "wake_echo")
             return False
 
+        # A named place is an exact lookup tried before the embedder, which can't tell sibling
+        # names ("c drive"/"d drive") apart. See docs/decisions/places.md.
         _t0 = time.perf_counter()
-        result = matcher.match(text)
+        place_label = places.resolve(text)
+        result = MatchResult(place_label, 1.0, None) if place_label else matcher.match(text)
         _record_timing("match", time.perf_counter() - _t0)
 
         # Social-intent acoustic gate (see _ACOUSTICALLY_GATED_SEEDS): the acoustic-only helper,
@@ -1172,14 +1191,17 @@ def main():
         if parsed is None and (result.intent is None or _interrogative_override):
             reject_reason = _should_reject_transcript(text, quality)
             if reject_reason is not None:
+                _output_playing = bool(state["output_was_playing"])
+                _enforced = gate_enforced(_output_playing)
                 _log_event(
-                    "transcript_rejected" if TRANSCRIPT_GATE_ENFORCED else "transcript_would_reject",
+                    "transcript_rejected" if _enforced else "transcript_would_reject",
                     text=text,
                     reason=reject_reason,
-                    enforced=TRANSCRIPT_GATE_ENFORCED,
+                    enforced=_enforced,
+                    output_playing=_output_playing,
                     **quality,
                 )
-                if TRANSCRIPT_GATE_ENFORCED:
+                if _enforced:
                     hud.resolve("didn't catch that " + DOT + " ignored", "dim")
                     hud.note(
                         f"rejected: {reject_reason} {DOT} no_speech={quality['no_speech_prob']:.2f} "
@@ -1224,6 +1246,12 @@ def main():
             speak(phrases.pick("dictation_start"))
             _record_stat("meta", text, "dictation_start")
             return False
+
+        if parsed is not None:
+            rerouted = reroute_screen_move(parsed, text)
+            if rerouted is not parsed:
+                hud.note(f"rerouted {parsed['action']} -> move_to_monitor (named a screen)")
+                parsed = rerouted
 
         # Checked on the resolved action so a number slipping through the LLM path (its schema only
         # expresses next/previous) is also declined. See docs/decisions/intent-resolution.md
@@ -1299,7 +1327,8 @@ def main():
             "maximize_app",
             "count_app_windows",
         ) and parsed["app"] != "none":
-            state["last_app"] = parsed["app"]
+            # The LLM's app list has no folder keys; "it" after a folder means its Explorer window.
+            state["last_app"] = "file_explorer" if parsed["app"] in places.FOLDERS else parsed["app"]
         elif parsed["action"] == "focus_vscode_repo":
             state["last_app"] = "vscode"
 

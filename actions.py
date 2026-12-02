@@ -20,6 +20,7 @@ import psutil
 import pywintypes
 import win32api
 import win32con
+import win32console
 import win32gui
 import win32process
 import win32profile
@@ -34,6 +35,7 @@ import fuzzy_match
 import memory
 import monitors
 import phrases
+import places
 import slots
 import timers
 import virtual_desktop
@@ -65,9 +67,20 @@ def _process_exe_name(hwnd) -> str:
         return ""
 
 
+def _own_terminal_window() -> int:
+    """The terminal window hosting Jarvis's own console (the HUD): never a voice target. 0 if none."""
+    try:
+        console = win32console.GetConsoleWindow()
+        return win32gui.GetAncestor(console, win32con.GA_ROOTOWNER) if console else 0
+    except Exception:
+        return 0
+
+
 def _matches_app(hwnd, app_key: str) -> bool:
     entry = APPS[app_key]
     if not win32gui.IsWindowVisible(hwnd) or not win32gui.GetWindowText(hwnd):
+        return False
+    if hwnd == _own_terminal_window():
         return False
     # Chrome_WidgetWin_1 is shared by every Electron app (VS Code, Discord, ...), so the window class
     # alone can't identify Chrome; the owning exe name must match too.
@@ -243,28 +256,57 @@ def _best_fuzzy_repo_match(normalized_query: str, candidates: "list[tuple[int, s
     return None
 
 
-def focus_vscode_repo(repo_name: str) -> Outcome:
-    """
-    repo_name is free text substring-matched against open Code.exe titles; the worst case is focusing
-    the wrong window. Unlike focus_or_launch_app this crosses virtual desktops ("go to X" navigates).
-    No exact match -> fuzzy fallback against real windows only; priming Whisper with repo names
-    caused false dispatches (docs/decisions/transcription.md).
-    """
-    normalized = repo_name.lower().replace("_", " ").replace("-", " ")
-    found: list[int] = []
-    all_code_windows: "list[tuple[int, str]]" = []
+def _code_windows() -> "list[tuple[int, str]]":
+    """(hwnd, title) of every visible VS Code window, all desktops."""
+    found: "list[tuple[int, str]]" = []
 
     def _enum(hwnd, _):
-        if not win32gui.IsWindowVisible(hwnd) or not win32gui.GetWindowText(hwnd):
-            return
-        if _process_exe_name(hwnd) != "code.exe":
-            return
-        title = win32gui.GetWindowText(hwnd).lower().replace("_", " ").replace("-", " ")
-        all_code_windows.append((hwnd, title))
-        if normalized in title:
-            found.append(hwnd)
+        title = win32gui.GetWindowText(hwnd)
+        if win32gui.IsWindowVisible(hwnd) and title and _process_exe_name(hwnd) == "code.exe":
+            found.append((hwnd, title))
 
     win32gui.EnumWindows(_enum, None)
+    return found
+
+
+def _repo_windows(repo_key: str) -> "list[int]":
+    folder = places.REPOS[repo_key]["folder"].lower()
+    return [hwnd for hwnd, title in _code_windows() if (app_titles.vscode_root(title) or "").lower() == folder]
+
+
+_REPO_OPEN_TIMEOUT = 20.0
+
+
+def _focus_or_open_repo(repo_key: str) -> Outcome:
+    """A places.REPOS entry: raise its window (any desktop), else open it; ok once the window exists."""
+    spoken = places.REPOS[repo_key]["spoken"]
+    windows = _repo_windows(repo_key)
+    if windows:
+        current_desktop = [hwnd for hwnd in windows if is_window_on_current_desktop(hwnd)]
+        _force_foreground((current_desktop or windows)[0])
+        return Outcome(phrases.pick("vscode_switching", repo=spoken), "ok")
+
+    subprocess.Popen(places.repo_launch_command(repo_key), shell=True)
+    if not _poll_until(lambda: bool(_repo_windows(repo_key)), timeout=_REPO_OPEN_TIMEOUT, interval=0.25):
+        return Outcome(phrases.pick("vscode_open_no_window", repo=spoken), "failed")
+    _force_foreground(_repo_windows(repo_key)[0])
+    return Outcome(phrases.pick("vscode_opening", repo=spoken), "ok")
+
+
+def focus_vscode_repo(repo_name: str) -> Outcome:
+    """
+    A places.REPOS name focuses or opens that repo. Any other repo_name is free text substring-matched
+    against open Code.exe titles (worst case: the wrong window), crossing virtual desktops, with a
+    fuzzy fallback against real windows only; priming Whisper with repo names caused false
+    dispatches (docs/decisions/transcription.md).
+    """
+    repo_key = places.find_repo(repo_name)
+    if repo_key is not None:
+        return _focus_or_open_repo(repo_key)
+
+    normalized = repo_name.lower().replace("_", " ").replace("-", " ")
+    all_code_windows = [(hwnd, title.lower().replace("_", " ").replace("-", " ")) for hwnd, title in _code_windows()]
+    found = [hwnd for hwnd, title in all_code_windows if normalized in title]
 
     if not found:
         fuzzy_hwnd = _best_fuzzy_repo_match(normalized, all_code_windows)
@@ -294,13 +336,19 @@ def switch_desktop(direction: str) -> Outcome:
 
 
 def snap_window(direction: str) -> Outcome:
-    """Synthesizes Win+Left/Right on whatever has focus, so there is no app parameter."""
+    """Synthesizes Win+Left/Right on whatever has focus (no app parameter); names it in the reply."""
+    fg_hwnd = win32gui.GetForegroundWindow()
+    if fg_hwnd and fg_hwnd == _own_terminal_window():
+        return Outcome(phrases.pick("own_window_focused"), "no_effect")
     vk_arrow = win32con.VK_LEFT if direction == "left" else win32con.VK_RIGHT
     win32api.keybd_event(win32con.VK_LWIN, 0, 0, 0)
     win32api.keybd_event(vk_arrow, 0, 0, 0)
     time.sleep(0.05)
     win32api.keybd_event(vk_arrow, 0, win32con.KEYEVENTF_KEYUP, 0)
     win32api.keybd_event(win32con.VK_LWIN, 0, win32con.KEYEVENTF_KEYUP, 0)
+    app_key = _resolve_app_key_for_window(fg_hwnd) if fg_hwnd else None
+    if app_key:
+        return Outcome(phrases.pick("snap_app", app=_spoken_app_name(app_key), direction=direction), "ok")
     return Outcome(phrases.pick("snap", direction=direction), "ok")
 
 
@@ -354,6 +402,45 @@ def toggle_mute() -> Outcome:
 def media_play_pause() -> Outcome:
     _tap_media_key(win32con.VK_MEDIA_PLAY_PAUSE)
     return Outcome(phrases.pick("play_pause"), "ok")
+
+
+_WM_APPCOMMAND = 0x0319
+_APPCOMMAND_MEDIA_PLAY = 46
+
+
+def _spotify_windows() -> "list[int]":
+    return _find_app_windows("spotify", current_desktop_only=False)
+
+
+def _spotify_is_playing() -> bool:
+    return any(app_titles.describe_spotify(win32gui.GetWindowText(hwnd)) for hwnd in _spotify_windows())
+
+
+def play_music() -> Outcome:
+    """
+    Start Spotify playing, launching it first if it isn't running. "Play" is posted to Spotify's own
+    window: it never toggles, and the global media key lands on whichever app holds the media
+    session. ok only once the title shows a track. See docs/decisions/places.md.
+    """
+    if "spotify" not in APPS:
+        return Outcome(phrases.pick("now_playing_no_spotify"), "failed")
+    if not _spotify_windows():
+        subprocess.Popen(APPS["spotify"]["launch_command"], shell=True)
+        if not _poll_until(lambda: bool(_spotify_windows()), timeout=15, interval=0.25):
+            return Outcome(phrases.pick("music_no_spotify_window"), "failed")
+    elif _spotify_is_playing():
+        return Outcome(phrases.pick("music_already_playing"), "no_effect")
+
+    # Re-posted while it stays idle: a Spotify still starting up drops the first one.
+    for _ in range(4):
+        for hwnd in _spotify_windows():
+            try:
+                win32gui.PostMessage(hwnd, _WM_APPCOMMAND, hwnd, _APPCOMMAND_MEDIA_PLAY << 16)
+            except Exception:
+                pass
+        if _poll_until(_spotify_is_playing, timeout=3, interval=0.1):
+            return Outcome(phrases.pick("music_playing"), "ok")
+    return Outcome(phrases.pick("music_not_started"), "failed")
 
 
 def media_next_track() -> Outcome:
@@ -739,6 +826,8 @@ _APP_SPOKEN_NAMES = {
     "file_explorer": "File Explorer",
     "settings": "Settings",
     "local_disk_d": "the D drive",
+    "local_disk_c": "the C drive",
+    "desktop_folder": "the Desktop folder",
     "terminal": "the terminal",
     "spotify": "Spotify",
 }
@@ -984,45 +1073,9 @@ def llm_screen_context() -> "str | None":
     return f'{app_label} -- "{descriptor}" on {monitor_label}'
 
 
-def move_window_to_monitor(hint_text: str = "") -> Outcome:
-    """
-    "Move this to my laptop screen": moves the FOREGROUND window to a named monitor (resolved via
-    monitors.resolve_monitor_mention). SetWindowPos into the target work_rect, not Win+Shift+Arrow:
-    stacked monitors make Left/Right ambiguous. Minimized windows are declined; maximized ones are
-    restored, moved, re-maximized (SetWindowPos on a maximized window snaps back to the old monitor).
-    Reports ok only if the window actually lands on the target monitor.
-    See docs/decisions/screens-windows.md and feedback-outcome.md.
-    """
-    monitors_list = monitors.list_monitors(force_refresh=True)
-    fg_hwnd = win32gui.GetForegroundWindow()
-    if not fg_hwnd or not win32gui.IsWindow(fg_hwnd):
-        return Outcome(phrases.pick("move_monitor_no_window"), "failed")
-
-    current_key = window_context.foreground_monitor_key()
-    target_key, reason = monitors.resolve_monitor_mention(hint_text, monitors_list, current_key)
-
-    if reason in ("numbered", "unnamed"):
-        return Outcome(phrases.pick("move_monitor_unnamed"), "no_effect")
-    if reason == "ambiguous" or (reason == "none" and target_key is None):
-        return Outcome(phrases.pick("move_monitor_unclear"), "no_effect")
-    if reason == "single":
-        return Outcome(phrases.pick("move_monitor_single"), "no_effect")
-
-    by_key = {m.key: m for m in monitors_list}
-    target_monitor = by_key.get(target_key)
-    if target_monitor is None:
-        return Outcome(phrases.pick("move_monitor_unnamed"), "no_effect")
-
-    if target_key == current_key:
-        return Outcome(
-            phrases.pick("move_monitor_already_there", monitor=_MONITOR_SPOKEN_NAMES.get(target_key, "that screen")),
-            "no_effect",
-        )
-
-    if win32gui.IsIconic(fg_hwnd):
-        return Outcome(phrases.pick("move_monitor_minimized"), "no_effect")
-
-    original_placement = win32gui.GetWindowPlacement(fg_hwnd)
+def _place_on_monitor(hwnd: int, target_key: str, by_key: dict) -> bool:
+    """SetWindowPos into the target's work_rect; True only once it has landed there (else restored)."""
+    original_placement = win32gui.GetWindowPlacement(hwnd)
     is_maximized = original_placement[1] == win32con.SW_SHOWMAXIMIZED
 
     # ShowWindow/SetWindowPos only POST to the target's queue: poll for each step's effect before the
@@ -1031,14 +1084,14 @@ def move_window_to_monitor(hint_text: str = "") -> Outcome:
         source_rect = original_placement[4]  # rcNormalPosition -- correct even while maximized/minimized
         source_monitor = by_key.get(monitors.monitor_key_for_rect(source_rect))
         source_work = source_monitor.work_rect if source_monitor else source_rect
-        new_rect = monitors.plan_move_rect(source_rect, source_work, target_monitor.work_rect)
+        new_rect = monitors.plan_move_rect(source_rect, source_work, by_key[target_key].work_rect)
 
         if is_maximized:
-            win32gui.ShowWindow(fg_hwnd, win32con.SW_RESTORE)
-            _poll_until(lambda: win32gui.GetWindowPlacement(fg_hwnd)[1] != win32con.SW_SHOWMAXIMIZED)
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            _poll_until(lambda: win32gui.GetWindowPlacement(hwnd)[1] != win32con.SW_SHOWMAXIMIZED)
 
         win32gui.SetWindowPos(
-            fg_hwnd,
+            hwnd,
             0,
             new_rect[0],
             new_rect[1],
@@ -1046,24 +1099,109 @@ def move_window_to_monitor(hint_text: str = "") -> Outcome:
             new_rect[3] - new_rect[1],
             win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE,
         )
-        _poll_until(lambda: monitors.monitor_key_for_rect(win32gui.GetWindowRect(fg_hwnd)) == target_key)
+        _poll_until(lambda: monitors.monitor_key_for_rect(win32gui.GetWindowRect(hwnd)) == target_key)
 
         if is_maximized:
-            win32gui.ShowWindow(fg_hwnd, win32con.SW_MAXIMIZE)
-            _poll_until(lambda: win32gui.GetWindowPlacement(fg_hwnd)[1] == win32con.SW_SHOWMAXIMIZED)
+            win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
+            _poll_until(lambda: win32gui.GetWindowPlacement(hwnd)[1] == win32con.SW_SHOWMAXIMIZED)
     except Exception:
         try:
-            win32gui.SetWindowPlacement(fg_hwnd, original_placement)
+            win32gui.SetWindowPlacement(hwnd, original_placement)
         except Exception:
             pass
-        return Outcome(phrases.pick("move_monitor_failed"), "failed")
+        return False
 
-    # Postcondition from GetWindowRect (current bounds), not rcNormalPosition, which is meaningless
-    # while maximized. Fail closed.
-    if not _poll_until(lambda: monitors.monitor_key_for_rect(win32gui.GetWindowRect(fg_hwnd)) == target_key):
-        return Outcome(phrases.pick("move_monitor_failed"), "failed")
+    # GetWindowRect (current bounds), not rcNormalPosition, which is meaningless while maximized.
+    return _poll_until(lambda: monitors.monitor_key_for_rect(win32gui.GetWindowRect(hwnd)) == target_key)
 
-    return Outcome(phrases.pick("move_monitor_ok", monitor=_MONITOR_SPOKEN_NAMES.get(target_key, "that screen")), "ok")
+
+_DEICTIC_SUBJECT_WORDS = {"this", "here", "current", "focused"}
+
+
+def _app_named_in(words: "list[str]") -> "str | None":
+    """Registered app named in words (key or spoken name); longest wins."""
+    padded = f" {' '.join(words)} "
+    best: "tuple[int, str] | None" = None
+    for key in APPS:
+        for name in (key.replace("_", " "), _spoken_app_name(key).lower().removeprefix("the ")):
+            if f" {name} " in padded and (best is None or len(name) > best[0]):
+                best = (len(name), key)
+    return best[1] if best else None
+
+
+def _move_subject_words(text: str) -> "list[str]":
+    """Words before the destination or source: what is being moved."""
+    words = monitors.spoken_words(text)
+    for i, word in enumerate(words):
+        if word in ("to", "onto", "into", "from"):
+            return words[:i]
+    return words
+
+
+def move_window_to_monitor(hint_text: str = "", app_key: str = "none") -> Outcome:
+    """
+    Moves a named app's best window, or for "this"/no app the foreground one (never Jarvis's own), to
+    the screen in monitors.destination_clause. See docs/decisions/screens-windows.md.
+    """
+    monitors_list = monitors.list_monitors(force_refresh=True)
+    by_key = {m.key: m for m in monitors_list}
+    subject = _move_subject_words(hint_text)
+    deictic = bool(set(subject) & _DEICTIC_SUBJECT_WORDS)
+    if app_key not in APPS and not deictic:
+        app_key = _app_named_in(subject) or app_key
+    named_app = app_key in APPS and not deictic
+
+    if named_app:
+        app_name = _spoken_app_name(app_key)
+        infos = window_context.enrich_windows(_find_app_windows(app_key, current_desktop_only=True))
+        if not infos:
+            return Outcome(phrases.pick("move_monitor_app_missing", app=app_name), "no_effect")
+        hints = window_context.extract_hints(" ".join(subject), _app_hint_stopwords(app_key))
+        ranked = window_context.rank_windows(
+            infos, hint_tokens=hints, preferred_monitor=window_context.foreground_monitor_key()
+        )
+        current_key = ranked[0].monitor_key
+    else:
+        fg_hwnd = win32gui.GetForegroundWindow()
+        if not fg_hwnd or not win32gui.IsWindow(fg_hwnd):
+            return Outcome(phrases.pick("move_monitor_no_window"), "failed")
+        if fg_hwnd == _own_terminal_window():
+            return Outcome(phrases.pick("own_window_focused"), "no_effect")
+        fg_app = _resolve_app_key_for_window(fg_hwnd)
+        app_name = _spoken_app_name(fg_app) if fg_app else None
+        current_key = window_context.foreground_monitor_key()
+
+    destination = monitors.destination_clause(hint_text)
+    target_key, reason = monitors.resolve_monitor_mention(destination, monitors_list, current_key)
+    if reason in ("numbered", "unnamed") or (target_key is not None and target_key not in by_key):
+        return Outcome(phrases.pick("move_monitor_unnamed"), "no_effect")
+    if reason == "single":
+        return Outcome(phrases.pick("move_monitor_single"), "no_effect")
+    if target_key is None:
+        return Outcome(phrases.pick("move_monitor_unclear"), "no_effect")
+    monitor_name = _MONITOR_SPOKEN_NAMES.get(target_key, "that screen")
+
+    if named_app:
+        movable = [info for info in ranked if info.monitor_key != target_key]
+        if not movable:
+            return Outcome(phrases.pick("move_monitor_already_there", monitor=monitor_name), "no_effect")
+        if movable[0].is_minimized:
+            return Outcome(phrases.pick("move_monitor_minimized"), "no_effect")
+        hwnd = movable[0].hwnd
+    else:
+        if target_key == current_key:
+            return Outcome(phrases.pick("move_monitor_already_there", monitor=monitor_name), "no_effect")
+        if win32gui.IsIconic(fg_hwnd):
+            return Outcome(phrases.pick("move_monitor_minimized"), "no_effect")
+        hwnd = fg_hwnd
+
+    if not _place_on_monitor(hwnd, target_key, by_key):
+        return Outcome(phrases.pick("move_monitor_failed"), "failed")
+    if named_app:
+        _force_foreground(hwnd)
+    if app_name:
+        return Outcome(phrases.pick("move_monitor_app_ok", app=app_name, monitor=monitor_name), "ok")
+    return Outcome(phrases.pick("move_monitor_ok", monitor=monitor_name), "ok")
 
 
 ACTIONS = {
@@ -1081,6 +1219,7 @@ ACTIONS = {
     "volume_down": volume_down,
     "toggle_mute": toggle_mute,
     "media_play_pause": media_play_pause,
+    "play_music": play_music,
     "media_next_track": media_next_track,
     "media_previous_track": media_previous_track,
     "lock_workstation": lock_workstation,
@@ -1101,6 +1240,7 @@ _NO_PARAM_ACTIONS = (
     "volume_down",
     "toggle_mute",
     "media_play_pause",
+    "play_music",
     "media_next_track",
     "media_previous_track",
     "lock_workstation",
@@ -1117,6 +1257,21 @@ _NO_PARAM_ACTIONS = (
     "screenshot_window",
 )
 
+_MOVE_VERBS = {"move", "send", "shift", "put"}
+_APP_CARRYING_ACTIONS = ("focus_or_launch_app", "minimize_app", "maximize_app", "move_to_monitor")
+
+
+def reroute_screen_move(parsed: dict, text: str) -> dict:
+    """Pure. Move verb + screen destination -> move_to_monitor, keeping the app. See screens-windows.md."""
+    if parsed["action"] not in (*_APP_CARRYING_ACTIONS, "switch_desktop", "snap_window"):
+        return parsed
+    if not set(monitors.spoken_words(text)) & _MOVE_VERBS:
+        return parsed
+    if not monitors.mentions_screen(monitors.destination_clause(text)):
+        return parsed
+    app = parsed["app"] if parsed["action"] in _APP_CARRYING_ACTIONS else "none"
+    return {"action": "move_to_monitor", "app": app, "direction": "none", "repo": ""}
+
 
 def dispatch_llm_action(parsed: dict, text: str = "") -> Outcome:
     """
@@ -1128,9 +1283,10 @@ def dispatch_llm_action(parsed: dict, text: str = "") -> Outcome:
     action = parsed["action"]
     if action == "focus_or_launch_app":
         result = ACTIONS[action](parsed["app"], text)
+    elif action == "move_to_monitor":
+        result = ACTIONS[action](text, parsed["app"])
     elif action in (
         "describe_screen",
-        "move_to_monitor",
         "volume_up",
         "volume_down",
         "set_timer",
@@ -1171,4 +1327,6 @@ def parse_fast_path_intent(label: str) -> dict | None:
         return {"action": action, "app": param, "direction": "none", "repo": ""}
     if action in ("switch_desktop", "snap_window"):
         return {"action": action, "app": "none", "direction": param, "repo": ""}
+    if action == "focus_vscode_repo":
+        return {"action": action, "app": "vscode", "direction": "none", "repo": param}
     return None

@@ -118,6 +118,15 @@ def test_no_match_and_none_actions_are_excluded_from_the_legitimacy_check(capsys
     assert "WARNING" not in out
 
 
+def test_rejections_enforced_during_playback_still_count_as_gate_candidates(capsys):
+    events = [
+        {"kind": "transcript_rejected", "text": "oh baby", "reason": "avg_logprob", "avg_logprob": -1.4},
+        {"kind": "transcript_would_reject", "text": "can they", "reason": "avg_logprob", "avg_logprob": -1.5},
+    ]
+    _report.report_transcript_gate(events)
+    assert "2 total (1 enforced while system output played)" in capsys.readouterr().out
+
+
 def test_no_would_reject_events_reports_cleanly(capsys):
     _report.report_transcript_gate([{"kind": "boot"}])
     out = capsys.readouterr().out

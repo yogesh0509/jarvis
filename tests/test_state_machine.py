@@ -330,6 +330,7 @@ def live():
         mp.setattr(main.sd, "InputStream", _fake_input_stream)
         mp.setattr(main.keyboard, "on_press_key", _capture_and_stop)
         mp.setattr(main, "_acquire_single_instance_lock", lambda: None)
+        mp.setattr(main, "_raise_process_priority", lambda: None)
         mp.setattr(main, "_log_event", lambda *a, **k: None)
         mp.setattr(main.hud, "init", lambda: None)
         mp.setattr(main, "speak", lambda *a, **k: None)
@@ -1153,6 +1154,68 @@ def test_the_gate_does_not_touch_an_ungated_fast_path_intent(live, monkeypatch):
     live["handle_transcript"]("mute", True, _NOISE_QUALITY, via_session=True)
 
     assert dispatched and dispatched[0]["action"] == "toggle_mute"
+
+
+def test_a_low_confidence_llm_bound_transcript_is_rejected_while_music_plays(live, monkeypatch):
+    # Lyrics transcribed over music were answered or dispatched by the LLM
+    # (docs/decisions/transcription.md).
+    spoken, events, earcon = [], [], []
+    monkeypatch.setattr(main, "speak", lambda text: spoken.append(text))
+    monkeypatch.setattr(main, "_log_event", lambda kind, **kw: events.append((kind, kw)))
+    monkeypatch.setattr(main.earcons, "play", lambda name: earcon.append(name))
+    monkeypatch.setattr(main.llm_intent, "infer", lambda *a, **k: pytest.fail("LLM consulted for a low-confidence lyric"))
+    _stub_match(live, monkeypatch, None, 0.4, "open chrome")
+    live["state"]["output_was_playing"] = True
+
+    live["handle_transcript"]("people are happy to your whole squad", False, _NOISE_QUALITY, via_session=False)
+
+    assert spoken == []
+    assert earcon == ["decline"]
+    rejected = [kw for kind, kw in events if kind == "transcript_rejected"]
+    assert rejected and rejected[0]["reason"] == "avg_logprob" and rejected[0]["output_playing"] is True
+
+
+def test_the_same_transcript_still_reaches_the_llm_when_nothing_plays(live, monkeypatch):
+    # Outside playback the gate stays shadow-only: real quiet-room commands overlap its threshold.
+    events, consulted = [], []
+    monkeypatch.setattr(main, "_log_event", lambda kind, **kw: events.append((kind, kw)))
+    no_match = {"action": "no_match", "app": "none", "direction": "none", "repo": ""}
+    monkeypatch.setattr(main.llm_intent, "infer", lambda *a, **k: consulted.append(a) or no_match)
+    _stub_match(live, monkeypatch, None, 0.4, "open chrome")
+    live["state"]["output_was_playing"] = False
+
+    live["handle_transcript"]("people are happy to your whole squad", False, _NOISE_QUALITY, via_session=False)
+
+    assert consulted
+    shadow = [kw for kind, kw in events if kind == "transcript_would_reject"]
+    assert shadow and shadow[0]["enforced"] is False
+
+
+def test_a_named_place_dispatches_without_the_matcher_or_the_llm(live, monkeypatch):
+    """live's matcher raises if consulted: places.resolve must answer first, and the LLM never runs."""
+    dispatched = []
+    monkeypatch.setattr(main, "dispatch_llm_action", lambda parsed, text: dispatched.append(parsed) or actions.Outcome("Done.", "ok"))
+    monkeypatch.setattr(main.llm_intent, "infer", lambda *a, **k: pytest.fail("LLM consulted for a named place"))
+
+    live["handle_transcript"]("open haystack", True, _CLEAN_QUALITY, via_session=True)
+    live["handle_transcript"]("Open my Downloads folder.", True, _CLEAN_QUALITY, via_session=True)
+
+    assert dispatched == [
+        {"action": "focus_vscode_repo", "app": "vscode", "direction": "none", "repo": "haystack"},
+        {"action": "focus_or_launch_app", "app": "downloads", "direction": "none", "repo": ""},
+    ]
+    # "minimize it" next: the LLM only knows file_explorer, not folder keys.
+    assert live["state"]["last_app"] == "file_explorer"
+
+
+def test_a_named_place_is_still_refused_while_paused(live, monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(main, "dispatch_llm_action", lambda parsed, text: dispatched.append(parsed))
+    live["state"]["enabled"] = False
+
+    live["handle_transcript"]("open downloads", True, _CLEAN_QUALITY, via_session=False)
+
+    assert dispatched == []
 
 
 # --- push-to-talk hold threshold ----------------------------------------

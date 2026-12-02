@@ -1,7 +1,7 @@
 """
 Fast path: embeds a transcript and takes the best cosine match against intent seed phrases. Below
 MATCH_THRESHOLD it falls back to llm_intent.py; parameterized/free-text phrases (VS Code repo
-names) always go there. App-targeted labels are compound "{action}:{app_or_dir}" (e.g.
+names not listed in places.py) always go there. App-targeted labels are compound "{action}:{app_or_dir}" (e.g.
 "switch_desktop:next"); actions.parse_fast_path_intent turns them into the LLM's dict shape.
 
 Decisions: docs/decisions/intent-resolution.md
@@ -108,7 +108,9 @@ INTENTS: dict[str, list[str]] = {
     "volume_up": ["turn the volume up", "volume up", "louder"],
     "volume_down": ["turn the volume down", "volume down", "quieter"],
     "toggle_mute": ["mute", "mute the volume", "unmute"],
-    "media_play_pause": ["play", "pause", "play music", "pause the music"],
+    "media_play_pause": ["play", "pause", "pause the music"],
+    # "music"/"song" phrasings start Spotify (never toggle); bare play/pause stay on the media key.
+    "play_music": ["play some music", "play music", "put on some music", "play music on spotify"],
     "media_next_track": ["next track", "skip this track", "next song"],
     "media_previous_track": ["previous track", "go back a track", "previous song"],
     "lock_workstation": ["lock my computer", "lock the screen", "lock windows"],
